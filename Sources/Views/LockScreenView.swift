@@ -11,10 +11,11 @@ struct LockScreenView: View {
             ShepherdMark(size: 166)
                 .shadow(color: .black.opacity(0.12), radius: 10, y: 5)
             VStack(spacing: 8) {
-                Text("Shepherd Finance")
-                    .font(.system(size: 34, weight: .semibold, design: .serif))
+                Text("**Shepherd** Finance")
+                    .font(.system(size: 34, design: .serif))
+                    .foregroundStyle(ShepherdPalette.cream)
                 Text("Use Touch ID or your Mac password to continue.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.78))
             }
             Button {
                 unlocking = true
@@ -26,20 +27,16 @@ struct LockScreenView: View {
                 Label(unlocking ? "Unlocking…" : "Unlock", systemImage: "lock.open")
                     .frame(width: 184)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+            .buttonStyle(ShepherdActionStyle())
             .keyboardShortcut(.defaultAction)
             .padding(.top, 10)
             Button("Recover database key…") { showingRecovery = true }
                 .buttonStyle(.link)
+                .foregroundStyle(ShepherdPalette.sunset)
         }
         .disabled(unlocking)
         .frame(width: 460, height: 450)
-        .background {
-            LinearGradient(colors: [.orange.opacity(0.12), .clear],
-                           startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-        }
+        .background(ShepherdPalette.midnight)
         .sheet(isPresented: $showingRecovery) {
             VStack(alignment: .leading, spacing: 15) {
                 Text("Recover database key").font(.title2)

@@ -1,6 +1,16 @@
 # Local application data, exports and statements
 Inbox/
 LocalData/
+Private/
+Exports/
+Statements/
+*.private.*
+*.[oO][fF][xX]
+*.[qQ][fF][xX]
+*.[qQ][iI][fF]
+*.[pP][dD][fF]
+*.dmg
+*.pkg
 *.db
 *.db-*
 *.sqlite

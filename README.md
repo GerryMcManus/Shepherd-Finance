@@ -10,10 +10,10 @@
 
 | View | What you can do |
 | --- | --- |
-| Dashboard | Review recorded balances and cash flow. Set a Credit union checking or savings balance manually. |
-| Transactions | Import Bank, Credit union, and Brokerage activity. Search by merchant or category. |
-| Portfolio | Preview a Brokerage Positions snapshot, choose one account, and replace its holdings. |
-| Analyst | Ask a question, inspect the generated SQLite query, and review results from a read-only connection. |
+| Dashboard | Review recorded balances and cash flow. Set a credit union checking or savings balance manually. |
+| Transactions | Import bank, credit union, and brokerage CSV files. Search by merchant or category. |
+| Portfolio | Preview a brokerage positions snapshot, choose one account, and replace its holdings. |
+| Analyst | Get a plain-English answer from local Qwen and expand the underlying data or read-only SQL. |
 | Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. |
 
 ## Run on a Mac
@@ -28,15 +28,21 @@ Use macOS 14 or later and Xcode with Swift 6 and support for Xcode 16 project fi
    ```
 
 3. Let Xcode resolve dependencies, then press **⌘R**. Choose **Unlock** and use Touch ID or your Mac password. A local ad hoc signature can cause Keychain error `-34018`.
-4. Optional for Analyst only, install [Ollama](https://ollama.com), run `ollama pull qwen3.5:9b`, and start the local service. The analyst sends your question and schema to `127.0.0.1:11434`. A retry can include the previous query and SQLite diagnostic. Check the generated SQL and results before relying on them.
+4. Optional for Analyst only, install [Ollama](https://ollama.com), run `ollama pull qwen3.5:9b`, and start the local service. The analyst sends your question and schema to `127.0.0.1:11434`. A retry can include the previous query and SQLite diagnostic. For nonempty results, Qwen receives the question, executed SQL and up to 50 result rows (8 KB) locally to write the answer. Partial summaries are labeled. Check the generated SQL and results before relying on them.
 
 **Upgrading an existing installation?** Keep the original signing team and bundle identifier to preserve Keychain access. The app still uses the internal name `LocalFinanceApp` for its storage and key identity.
 
 ## Import a statement
 
-- **Transactions → Import CSV** lets you choose an institution, account, and file. Use a consistent account name for repeat imports. Only use posted Credit union transactions. Check for duplicates across overlapping exports. Transaction imports leave balances unchanged.
+- **Transactions → Import CSV** lets you choose a CSV format, account, and file. Choose **Bank** for transaction dates and debit/credit columns, **Credit union** for posting dates and amounts, or **Brokerage** for activity with run dates. Use a consistent account name for repeat imports. Only use posted credit union transactions. Check for duplicates across overlapping exports. Transaction imports leave balances unchanged.
 - **Show Inbox in Finder** opens `~/Library/Application Support/LocalFinanceApp/Inbox/`. The app watches this folder after unlock. Wait for each file to finish copying, then select it and confirm the import. Original files stay in place and remain readable outside the encrypted database.
 - **Portfolio → Import Brokerage Positions** expects a complete USD Positions export. Select and verify each account separately. Import replaces its previous holdings and sets its balance to the sum of exported values, including cash positions. An incomplete export or omitted liabilities can make this differ from the brokerage balance.
+
+If you already have named institutions, select the original **Local institution** when importing transactions or positions for an existing account. These labels come from your encrypted database. The CSV format determines how the app reads the file.
+
+## Sharing examples
+
+Use fictional transactions and generic format names in issues, test files, and screenshots. Keep statements and institution mappings outside the checkout. Review all branches, tags, release attachments, and build logs for identifying details before publishing. A later edit leaves earlier commits readable.
 
 ## Storage and recovery
 
@@ -50,4 +56,6 @@ If you lose the original key and cannot decrypt a matching key backup, the datab
 
 ## Tests
 
-Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, and read-only queries. Interactive authentication and Keychain prompts require a signed app and manual testing on a Mac.
+Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, and read-only queries.
+
+Before a release candidate, run `bash scripts/verify-release.sh`. It fails if this Mac has no valid signing identity, builds the Release app with normal signing enabled, rejects ad hoc signatures, and verifies the resulting bundle with `codesign`. Keep the resulting app with `KEEP_BUILD_ARTIFACTS=1` and perform the printed Unlock/reject/relaunch check; macOS user-presence prompts require a person and cannot be meaningfully automated. For a distribution-signed artifact, add `VERIFY_GATEKEEPER=1` to run the Gatekeeper assessment.

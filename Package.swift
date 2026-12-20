@@ -12,7 +12,7 @@ let package = Package(
             dependencies: [.product(name: "GRDB", package: "GRDB.swift")],
             path: "Sources",
             exclude: ["Assets.xcassets"],
-            resources: [.copy("Shepherd.png")]
+            resources: [.copy("Shepherd.png"), .process("Artwork")]
         ),
         .testTarget(name: "LocalFinanceAppTests", dependencies: ["LocalFinanceApp"], path: "Tests")
     ]

@@ -6,13 +6,48 @@ struct SecurityView: View {
     @State private var password = ""
     @State private var confirmation = ""
     var body: some View {
-        Form {
-            Text("Encrypted key backup").font(.title2)
-            Text("Save this backup separately from your Mac and remember its password. Both the database and the key backup are needed for recovery.")
-            SecureField("Backup password (at least 16 characters)", text: $password)
-            SecureField("Confirm password", text: $confirmation)
-            Button("Export encrypted key backup…") { Task { await exportBackup() } }.disabled(password != confirmation || password.count < 16)
-        }.padding().frame(maxWidth: 600)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                PageHeader(title: "Security") { EmptyView() }
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "key.fill")
+                            .foregroundStyle(ShepherdPalette.accent)
+                            .font(.title2)
+                            .frame(width: 40, height: 40)
+                            .background(ShepherdPalette.accent.opacity(0.1), in: Circle())
+                        Text("Encrypted key backup").font(.title2.weight(.semibold))
+                    }
+                    Text("Save this file separately from your Mac and keep its password safe. Recovery requires both the database and its key backup.")
+                        .foregroundStyle(ShepherdPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Divider()
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Backup password").font(.headline)
+                        SecureField("At least 16 characters", text: $password)
+                            .accessibilityLabel("Backup password, at least 16 characters")
+                    }
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Confirm password").font(.headline)
+                        SecureField("Repeat your password", text: $confirmation)
+                            .accessibilityLabel("Confirm password")
+                        if !confirmation.isEmpty && password != confirmation {
+                            Text("Passwords don’t match.").foregroundStyle(ShepherdPalette.accent)
+                        }
+                    }
+                    Button { Task { await exportBackup() } } label: {
+                        Label("Export encrypted key backup…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(ShepherdActionStyle())
+                    .disabled(password != confirmation || password.count < 16)
+                }
+                .controlSize(.large)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 560, alignment: .leading)
+                .shepherdPanel(padding: 24)
+            }
+            .padding(26)
+        }
     }
     @MainActor private func exportBackup() async {
         do {

@@ -13,36 +13,107 @@ struct PortfolioView: View {
     @State private var confirmComplete = false
     private var snapshot: BrokeragePositionsSnapshot? { snapshots.first { $0.id == selected } }
     var body: some View {
-        NavigationStack {
-            List(state.holdings) { item in
-                HStack {
-                    VStack(alignment: .leading) { Text(item.symbol).bold(); Text(item.name).foregroundStyle(.secondary); Text(state.accounts.first { $0.id == item.accountID }?.name ?? "Unknown account").font(.caption).foregroundStyle(.secondary) }
-                    Spacer(); Text(item.quantity.map { "\($0.formatted()) shares" } ?? "Quantity unavailable").foregroundStyle(.secondary)
-                    Text((item.currentValue ?? ((item.marketPrice ?? 0) * (item.quantity ?? 0))).currency).frame(width: 120, alignment: .trailing)
-                }
+        VStack(alignment: .leading, spacing: 20) {
+            PageHeader(title: "Portfolio") {
+                if !state.holdings.isEmpty { importButton }
             }
-            .navigationTitle("Portfolio")
-            .toolbar { Button("Import Brokerage Positions…") { chooseFile() } }
-            .overlay { if state.holdings.isEmpty { ContentUnavailableView("No holdings", systemImage: "chart.pie", description: Text("Use Import Brokerage Positions to add a snapshot.")) } }
-            .sheet(isPresented: $showingPreview) {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Review Brokerage positions").font(.title2)
-                    Picker("Brokerage account", selection: $selected) { ForEach(snapshots) { Text($0.label).tag($0.id) } }
-                        .onChange(of: selected) { _, newValue in accountName = snapshots.first { $0.id == newValue }?.name ?? ""; confirmComplete = false }
-                    LegacyInstitutionPicker(selection: $existingInstitution, category: "Brokerage")
-                    TextField("Local account name", text: $accountName)
-                    Picker("Account type", selection: $kind) { Text("Brokerage").tag(AccountKind.brokerage); Text("Retirement").tag(AccountKind.retirement) }
-                    if let snapshot {
-                        Text("\(snapshot.positions.count) positions · exported value \(snapshot.total.currency)").bold()
-                        List(snapshot.positions.indices, id: \.self) { i in let position = snapshot.positions[i]; HStack { Text(position.symbol); Text(position.name).lineLimit(1); Spacer(); Text(position.value.currency) } }.frame(height: 170)
-                    }
-                    Text("This replaces the holdings for the selected local account and sets its balance to the sum shown above. A filtered or incomplete export produces an incomplete balance; it may differ from Brokerage's account balance. Only USD positions are supported.").foregroundStyle(.secondary)
-                    Toggle("I have checked this is the complete positions export for this account", isOn: $confirmComplete)
-                    HStack { Button("Cancel") { showingPreview = false }; Spacer(); Button("Import snapshot") { applySnapshot() }.disabled(!confirmComplete || accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || snapshot == nil) }
-                }.padding().frame(width: 620)
+            if state.holdings.isEmpty {
+                LedgerPlaceholder(artwork: ShepherdArtwork.outlook, title: "Add your holdings",
+                                  detail: "Choose a complete positions CSV from your brokerage. You’ll review the snapshot before importing it.") {
+                    importButton
+                }
+            } else {
+                holdingsTable
             }
         }
+        .padding(26)
+        .sheet(isPresented: $showingPreview) { reviewSheet }
     }
+
+    private var importButton: some View {
+        Button(action: chooseFile) {
+            Label("Import Brokerage Positions…", systemImage: "square.and.arrow.down")
+        }
+        .buttonStyle(ShepherdActionStyle())
+    }
+
+    private var holdingsTable: some View {
+        Table(state.holdings) {
+            TableColumn("Holding") { item in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.symbol).fontWeight(.semibold)
+                    Text(item.name).font(.subheadline).foregroundStyle(ShepherdPalette.secondary)
+                        .lineLimit(1).help(item.name)
+                }
+                .padding(.vertical, 7)
+            }
+            TableColumn("Account") { item in
+                Text(state.accounts.first { $0.id == item.accountID }?.name ?? "Unknown account")
+                    .lineLimit(1)
+            }
+            TableColumn("Quantity") { item in
+                Text(item.quantity.map { "\($0.formatted()) shares" } ?? "Quantity unavailable")
+                    .foregroundStyle(ShepherdPalette.secondary)
+                    .monospacedDigit()
+            }
+            .width(min: 120, ideal: 155)
+            TableColumn("Value") { item in
+                Text((item.currentValue ?? ((item.marketPrice ?? 0) * (item.quantity ?? 0))).currency)
+                    .monospacedDigit().fontWeight(.medium)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+            }
+            .width(min: 110, ideal: 140)
+        }
+        .scrollContentBackground(.hidden)
+        .alternatingRowBackgrounds(.disabled)
+        .shepherdPanel(padding: 8)
+    }
+
+    private var reviewSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Review brokerage positions").font(.title2.weight(.semibold))
+            Picker("Brokerage account", selection: $selected) {
+                ForEach(snapshots) { Text($0.label).tag($0.id) }
+            }
+            .onChange(of: selected) { _, newValue in
+                accountName = snapshots.first { $0.id == newValue }?.name ?? ""
+                confirmComplete = false
+            }
+            LegacyInstitutionPicker(selection: $existingInstitution, category: "Brokerage")
+            TextField("Local account name", text: $accountName)
+            Picker("Account type", selection: $kind) {
+                Text("Brokerage").tag(AccountKind.brokerage)
+                Text("Retirement").tag(AccountKind.retirement)
+            }
+            if let snapshot {
+                Text("\(snapshot.positions.count) positions · exported value \(snapshot.total.currency)")
+                    .font(.headline).monospacedDigit()
+                List(snapshot.positions.indices, id: \.self) { i in
+                    let position = snapshot.positions[i]
+                    HStack {
+                        Text(position.symbol).fontWeight(.medium)
+                        Text(position.name).lineLimit(1)
+                        Spacer()
+                        Text(position.value.currency).monospacedDigit()
+                    }
+                }
+                .frame(height: 170)
+            }
+            Text("This replaces the holdings for the selected local account and sets its balance to the sum shown above. A filtered or incomplete export can produce a balance that differs from your brokerage balance. Only USD positions are supported.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Toggle("I have checked this is the complete positions export for this account", isOn: $confirmComplete)
+            HStack {
+                Button("Cancel") { showingPreview = false }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Import snapshot") { applySnapshot() }
+                    .disabled(!confirmComplete || accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || snapshot == nil)
+            }
+        }
+        .padding(24)
+        .frame(width: 620)
+    }
+
     private func chooseFile() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.commaSeparatedText]; panel.allowsMultipleSelection = false; panel.directoryURL = state.inbox.folder
         guard panel.runModal() == .OK, let url = panel.url else { return }
