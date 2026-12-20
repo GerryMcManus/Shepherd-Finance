@@ -1,0 +1,10 @@
+// Shared settings. Keep the same app identity for existing Keychain items.
+PRODUCT_BUNDLE_IDENTIFIER = com.localfinance.app
+PRODUCT_NAME = Shepherd Finance
+PRODUCT_MODULE_NAME = LocalFinanceApp
+INFOPLIST_KEY_CFBundleDisplayName = Shepherd Finance
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
+
+// Keep machine-specific signing settings out of the shared project.
+#include? "Local.xcconfig"

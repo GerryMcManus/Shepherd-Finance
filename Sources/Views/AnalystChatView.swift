@@ -1,0 +1,5 @@
+import SwiftUI
+struct AnalystChatView: View { @State private var question = ""; @State private var answer = ""; @State private var sql = ""; @State private var working = false
+    var body: some View { VStack(alignment: .leading) { Text("Ask your finances").font(.largeTitle.bold()); TextEditor(text: $question).frame(height: 90).overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary)); HStack { Button("Ask") { Task { await ask() } }.disabled(question.isEmpty || working); if working { ProgressView() } }; if !answer.isEmpty { Text(answer).textSelection(.enabled) }; if !sql.isEmpty { DisclosureGroup("View SQL") { Text(sql).font(.system(.body, design: .monospaced)).textSelection(.enabled) } }; Spacer() }.padding() }
+    @MainActor private func ask() async { working = true; sql = ""; answer = ""; defer { working = false }; do { let result = try await SQLAnalystService().answer(question: question); sql = result.sql; answer = result.rows.isEmpty ? "No matching rows." : result.rows.map { $0.map { "\($0.key): \($0.value)" }.joined(separator: ", ") }.joined(separator: "\n") } catch { answer = "Unable to answer: \(error.localizedDescription)" } }
+}
