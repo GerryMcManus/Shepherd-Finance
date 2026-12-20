@@ -10,11 +10,48 @@
 
 | View | What you can do |
 | --- | --- |
-| Dashboard | Review recorded balances and cash flow. Set a credit union checking or savings balance manually. |
-| Transactions | Import bank, credit union, and brokerage CSV files. Search by merchant or category. |
-| Portfolio | Preview a brokerage positions snapshot, choose one account, and replace its holdings. |
+| Dashboard | Review recorded balances and cash flow. Set a checking or savings balance manually. |
+| Transactions | Import bank and brokerage CSV files. Search by merchant or category. |
+| Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. |
 | Analyst | Get a plain-English answer from local Qwen and expand the underlying data or read-only SQL. |
 | Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. |
+
+## Optional Gmail connection
+
+Use the signed Mac app. **Security → Gmail** verifies a dedicated account using Google’s [desktop OAuth flow](https://developers.google.com/identity/protocols/oauth2/native-app). The [read-only permission](https://developers.google.com/workspace/gmail/api/auth/scopes) covers all mail in the selected account. Connecting verifies the profile email address. Mail is read only during inspection and user-requested sync. Background monitoring is off.
+
+1. [Create a separate project](https://console.cloud.google.com/projectcreate) for Shepherd and [enable Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) in that project.
+2. Under [Google Auth Platform → Branding](https://console.cloud.google.com/auth/branding), select Get started, enter Shepherd Finance and your support and contact email, and select External for a personal Gmail account.
+3. In [Audience](https://console.cloud.google.com/auth/audience) add the dedicated Gmail address as a test user. Under [Data Access](https://console.cloud.google.com/auth/scopes) add only `https://www.googleapis.com/auth/gmail.readonly`.
+4. In [Clients](https://console.cloud.google.com/auth/clients) create a Desktop app client and download its JSON file. Keep the file private outside the project directory.
+5. In Shepherd’s Security view enter the dedicated account’s primary email address and choose the JSON. Sign in to that same account in the browser, review the permission and return to Shepherd. Select **Check connection** to test token refresh.
+
+The client configuration, email and refresh token are saved together in a separate device-only Keychain item. In [Testing mode](https://developers.google.com/identity/protocols/oauth2#expiration), Google normally expires this grant after seven days. Use Reconnect with the same JSON. Disconnect clears local credentials and requests revocation for the project. If you authorized the wrong account, or revocation failed, remove the grant from [Google Account connections](https://myaccount.google.com/connections).
+
+## Inspect an account summary
+
+Choose **Security → Gmail → Inspect account email**. The inspector requests headers for up to ten matches. Change the Gmail query or use **Recent mail** if the default search misses the summary. Selecting a message retrieves the full Gmail payload. The inspector displays plain text, strips HTML tags when needed, ignores attachments and does not load remote images. It does not persist the message body.
+
+Review the sender, delivery date and original text. The sender field is unverified. Choose one existing checking or savings account, select the current balance if appropriate and mark dated amounts as money in or out. Repeat for another account as needed. Labels, dates and amounts are suggestions. Skip anything ambiguous. Only **Apply changes** writes to the ledger.
+
+The parser recognizes US dollar amounts with cents and same-line dates such as 12/10/2026 or 2026-12-10. The balance guard compares Gmail delivery times for previously applied summaries per account. Check the actual statement date yourself, particularly for delayed mail or manual balance updates. Overlapping rows use date, description, original amount and occurrence within the message for duplicate detection. Changed descriptions and repeated identical purchases may need review.
+
+## Sync transactions on demand
+
+Open **Transactions → Sync Now** for initial setup, or use **Security → Gmail → Set up transaction sync** to change the rules. These optional mappings are kept alongside the grant in Keychain. Leave an institution off until ready. If upgrading from an issuer-specific rule, reselect the card and supply the domain. The card rule accepts the specified domain and its subdomains. Use the narrowest trusted domain. Disconnecting clears the settings.
+
+- For account summaries, choose one checking or savings account. Use **Inspect email** to select a known single-account alert and **Use this sender for sync** to fill its address. Enter a distinctive account label copied from that message. Do not enable this rule for combined statements. Dated, single-amount rows require an explicit sign or clear debit or credit wording. Review skipped activity in the inspector.
+- For purchase alerts, select a credit card, enter the authenticated sender domain (for example, `cards.example`) and the last four digits. The parser expects a purchase alert with one amount, card identifier and recognizable merchant. If there is no supported date, it uses the local delivery day. The first live alert still needs validation.
+
+**Save settings** does not import. **Save & Sync Now** and subsequent **Transactions → Sync Now** searches cover the last 30 days of matching Gmail messages. The app checks Gmail authentication headers for aligned DKIM and DMARC passes. Unrecognized or conflicting messages are skipped. Review **Pending** for mistakes, especially after changing account mappings. No email summary balance is applied by sync.
+
+## Pending transactions
+
+The encrypted database can accept pending alerts through `AppState.ingestPending`. The inspector uses the same pending storage and reconciliation in an atomic write with any approved balance change. Use a stable source ID per account and a signed amount (negative for purchases). Convert local authorization dates with `PendingTransaction.ledgerDay` to match CSV calendar days.
+
+Dashboard spending includes posted and pending outflows from checking, savings and credit cards, excluding marked transfers. Credits do not reduce this gross total. Account balances and posted cash flow exclude pending items. An unresolved posting and its pending alert can both contribute to spending until linked.
+
+Open **Transactions → Pending** to review suggestions. Matching requires a unique pair on the same account, signed amount and merchant (ignoring case, spaces and punctuation), with a posting zero to seven days after authorization. At 14 days, even an exact match requires review. Linking or dismissing a pending item preserves the original posting and prevents the same alert from returning.
 
 ## Run on a Mac
 
@@ -34,11 +71,43 @@ Use macOS 14 or later and Xcode with Swift 6 and support for Xcode 16 project fi
 
 ## Import a statement
 
-- **Transactions → Import CSV** lets you choose a CSV format, account, and file. Choose **Bank** for transaction dates and debit/credit columns, **Credit union** for posting dates and amounts, or **Brokerage** for activity with run dates. Use a consistent account name for repeat imports. Only use posted credit union transactions. Check for duplicates across overlapping exports. Transaction imports leave balances unchanged.
+- **Transactions → Import CSV** lets you choose a CSV format, account, and file. Choose **Bank** for transaction dates and debit/credit columns, **Posted activity** for posting dates and amounts, or **Brokerage** for activity with run dates. Use a consistent account name for repeat imports. Only use posted transactions. Check for duplicates across overlapping exports. Transaction imports leave balances unchanged.
 - **Show Inbox in Finder** opens `~/Library/Application Support/LocalFinanceApp/Inbox/`. The app watches this folder after unlock. Wait for each file to finish copying, then select it and confirm the import. Original files stay in place and remain readable outside the encrypted database.
-- **Portfolio → Import Brokerage Positions** expects a complete USD Positions export. Select and verify each account separately. Import replaces its previous holdings and sets its balance to the sum of exported values, including cash positions. An incomplete export or omitted liabilities can make this differ from the brokerage balance.
+- **Portfolio → Import positions or trades** expects a complete USD Positions export. Select and verify each account separately. Import replaces its previous holdings and sets its balance to the sum of exported values, including cash positions. An incomplete export or omitted liabilities can make this differ from the brokerage balance.
+
+Under **Bank → Custom bank columns and formats**, enter an unfamiliar header name or a one-based column number such as `#3`. UTF-8 files may use commas, tabs, semicolons or pipes. For files without headers, turn on **No header** and map every required field by number. Skip any introductory rows. Use one account per file. Supply a date, a description and either a signed amount or separate outflow and inflow columns. For unsigned amounts, map a debit/credit indicator or reverse the sign for positive charges. Month-first dates and decimal points are the defaults. Check the settings before switching files.
+
+For example, a fictional semicolon-separated export with day-first dates and decimal commas could contain
+
+```text
+Date;Payee;Money Out;Money In
+23/04/2024;Example Café;8,50;
+24/04/2024;Example Refund;;2,00
+```
 
 If you already have named institutions, select the original **Local institution** when importing transactions or positions for an existing account. These labels come from your encrypted database. The CSV format determines how the app reads the file.
+
+## Measure returns from trade dates
+
+1. Import current positions first. For each account, download completed activity as CSV from the broker’s account history. For older purchases, check your statements and individual purchase lots.
+2. Open **Portfolio → Performance → Trade history**. Select the matching account and choose **Import activity CSV**. Include all buys, sales, cash distributions and their reinvestments. Review skipped rows before saving. Use **Add manually** for older trades, entering the total dollar amount including fees. A split adjustment takes the signed change in shares with no cash flow.
+3. Choose **Refresh prices** to update values and expand older one-year caches. Click a holding to see its first purchase, return and purchase-day markers. Price and modeled performance charts offer 1M, 3M, 6M, 1Y, 2Y, 3Y, 5Y and 10Y. Personal returns use all saved trades, including those older than the price charts.
+
+The portfolio import button recognizes both positions and activity. For multi-account CSV or tab-separated activity files, select each matching USD account and import its rows separately. Cash sweeps and deposits are excluded from investment returns. It uses Trade Date if present, otherwise Run Date or Date. It also reads Action, Symbol, Quantity, Amount ($) or Amount, and Account Number when supplied. Check run dates against confirmations if processing dates differ from trade dates. Repeat downloads are matched by account, ticker, date, action, share count and amount, preserving identical fills within a file. Positions imports preserve history. The separate Transactions importer lacks share details, so import activity again here if needed. This adds no ledger transactions.
+
+**Your investment return** measures the selected securities, including closed positions. Gain equals ending values plus sales and distributions less buys and reinvestments. The annualized [money-weighted return (XIRR)](https://support.microsoft.com/en-us/excel/functions/xirr-function) uses dated flows and a 365-day year. Remaining positions use their quote dates or the dates their snapshots were imported. Import current snapshots promptly. Cash balances and account transfers are outside this calculation, so the result may differ from the broker’s whole-account performance. A share mismatch blocks the result. Missing dividends or omitted closed positions can still affect it. Review any skipped activity, transfers or corporate actions. Historical risk and benchmark charts continue to model current holdings separately.
+
+## Analyze a portfolio
+
+Choose one account or **All accounts**. **Refresh prices** previews the symbols before contacting any provider. A one-time refresh sends tickers to Yahoo Finance for quotes and up to ten years of daily adjusted prices, and to [TickerInside](https://tickerinside.com/api/) for classifications and fund disclosures. Yahoo also receives the [S&P 500 Total Return Index](https://finance.yahoo.com/quote/%5ESP500TR/) symbol. The requests omit account details, quantities, balances and basis. Ticker lists can still reveal investments. Optional live updates fetch Yahoo prices every five minutes while active and stop on leaving Portfolio, switching accounts or importing positions.
+
+- **Holdings** uses USD quotes times reported shares. Cash, missing quantities and unsupported positions retain their import values. Click a symbol for adjusted price history. Unrealized gain subtracts total basis only on rows with known basis and value. The percentage uses those rows’ combined basis when positive.
+- **Performance** models buying the current weights at the start of the selected period, reinvesting distributions and leaving cash flat. Chart dates use common trading days and may cover less than the selected range. The model requires history for every noncash position with value. The separate recorded chart keeps one balance per account per import day (New York time), starting with imports made after this upgrade. It carries the last balance forward and includes deposits and withdrawals.
+- **Risk** uses modeled returns. Maximum drawdown is the largest decline from a prior peak. Beta divides portfolio/index covariance by index variance. Annualized volatility is the sample standard deviation of daily returns times √252. Beta, volatility and the score require 20 matched daily returns. Shepherd’s descriptive 0–100 score gives up to 50 points each for volatility and absolute drawdown, rising linearly to 40% and 50% respectively. This custom scale does not predict future losses.
+- **Allocation** groups stocks by sector and shows ETFs and mutual funds separately. Select a slice or category name for a second chart ranked by market value across selected accounts. Cash and fixed income are excluded from these charts. Expand **Sector exposure including funds** for the full portfolio breakdown. Edit **Classes & targets** to override classes by symbol and set one target mix totaling 100% for all selections. Drift is current minus target in percentage points. Allocation and return modeling require nonnegative values and a positive total.
+- **Overlap** adds the smaller reported weight of each shared position for every pair of distinct funds. The same fund held in several accounts counts once. Check the disclosure dates and coverage before comparing funds. Partial or differently dated filings can understate overlap. Sector and overlap calculations use [TickerInside data](https://tickerinside.com/api/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), aggregated locally. Expand the data sources in the app for individual links.
+
+Quotes may be delayed, and Yahoo’s chart endpoint is unofficial. A failed refresh can leave cached values in use. Check the quote date and coverage. The encrypted cache stays separate from the brokerage snapshots, so Dashboard and Analyst still use imported balances and holdings. The app makes no requests to market providers on unlock or import.
 
 ## Sharing examples
 
@@ -58,4 +127,12 @@ If you lose the original key and cannot decrypt a matching key backup, the datab
 
 Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, and read-only queries.
 
+Portfolio tests use synthetic data by default. Run `SHEPHERD_MARKET_SMOKE=1 swift test --build-system native --filter MarketDataTests` to check the providers with your own comma-separated `SHEPHERD_MARKET_SYMBOLS` (two overlapping funds first, then equities).
+
 Before a release candidate, run `bash scripts/verify-release.sh`. It fails if this Mac has no valid signing identity, builds the Release app with normal signing enabled, rejects ad hoc signatures, and verifies the resulting bundle with `codesign`. Keep the resulting app with `KEEP_BUILD_ARTIFACTS=1` and perform the printed Unlock/reject/relaunch check; macOS user-presence prompts require a person and cannot be meaningfully automated. For a distribution-signed artifact, add `VERIFY_GATEKEEPER=1` to run the Gatekeeper assessment.
+
+## Before committing
+
+Run `git config --local core.hooksPath .githooks` once per clone. The hook needs Python 3 and checks staged files locally for private exports, key files and common credential patterns. Run `python3 scripts/scan_secrets.py --worktree` to include unstaged and untracked files that Git does not ignore. Run `python3 scripts/test_secret_hook.py` to test the hook in a temporary repository.
+
+Review the staged diff too. Pattern checks can miss sensitive data and do not inspect earlier commits. Keep local credentials and real statements outside version control.

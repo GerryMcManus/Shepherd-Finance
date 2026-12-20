@@ -3,9 +3,14 @@ import Foundation
 @MainActor
 final class AppState: ObservableObject {
     @Published var isUnlocked = false
+    @Published var syncingMail = false
     @Published var accounts: [Account] = []
+    @Published var pending: [ReconciliationEngine.Review] = []
     @Published var transactions: [Transaction] = []
     @Published var holdings: [Holding] = []
+    @Published var portfolio = PortfolioData()
+    @Published var marketStatus: String?
+    @Published private(set) var refreshingMarket = false
     @Published var errorMessage: String?
     @Published var notice: String?
     @Published var inboxFiles: [URL] = []
@@ -19,14 +24,27 @@ final class AppState: ObservableObject {
             try await database.open()
             accounts = try await database.fetchAccounts()
             transactions = try await database.fetchTransactions()
+            pending = try await database.pendingReviews()
             holdings = try await database.fetchHoldings()
+            await loadPortfolio()
             isUnlocked = true
             do { try inbox.start { [weak self] in self?.refreshInbox() } } catch { errorMessage = "Unable to watch Inbox: \(error.localizedDescription)" }
         } catch { errorMessage = error.localizedDescription }
     }
+    var spending: SpendingSummary {
+        SpendingSummary(accounts: accounts, posted: transactions, pending: pending.map(\.item))
+    }
+
+    /// Entry point for authenticated, parsed alerts. Never write alerts to the posted ledger.
+    func ingestPending(_ items: [PendingTransaction]) async throws {
+        guard isUnlocked else { throw DatabaseError.locked }
+        try await database.addPending(items)
+        pending = try await database.pendingReviews()
+    }
+
     func refreshInbox() { do { inboxFiles = try inbox.files() } catch { errorMessage = "Unable to read Inbox: \(error.localizedDescription)" } }
     func refresh() async {
-        do { accounts = try await database.fetchAccounts(); transactions = try await database.fetchTransactions(); holdings = try await database.fetchHoldings() } catch { errorMessage = error.localizedDescription }
+        do { accounts = try await database.fetchAccounts(); transactions = try await database.fetchTransactions(); pending = try await database.pendingReviews(); holdings = try await database.fetchHoldings() } catch { errorMessage = error.localizedDescription }
     }
     func saveCreditUnionBalance(name: String, kind: AccountKind, balance: Decimal, existingID: UUID?) async throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -37,10 +55,10 @@ final class AppState: ObservableObject {
             account = found
         } else {
             guard !accounts.contains(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) else { throw CSVError.invalid("An account with that name already exists. Select it to update its balance.") }
-            account = Account(name: trimmed, institution: "Credit union", kind: kind, balance: balance)
+            account = Account(name: trimmed, institution: "Bank", kind: kind, balance: balance)
         }
         account.balance = balance
-        try await database.save(accounts: [account]); await refresh(); notice = "Credit union balance saved. Update it when it changes; it is not synced automatically."
+        try await database.save(accounts: [account]); await refresh(); notice = "Account balance saved. Update it when it changes; it is not synced automatically."
     }
     private func checkLegacyName(_ name: String, matched: Bool) throws {
         if !matched && accounts.contains(where: {
@@ -49,7 +67,7 @@ final class AppState: ObservableObject {
             throw CSVError.invalid("Choose the existing institution for this account or use a different account name.")
         }
     }
-    func importCSV(url: URL, institution: String, format: String, accountName: String, kind: AccountKind) async {
+    func importCSV(url: URL, institution: String, format: String, accountName: String, kind: AccountKind, bank: BankCSVParser = BankCSVParser()) async {
         do {
             let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -59,11 +77,15 @@ final class AppState: ObservableObject {
             try checkLegacyName(name, matched: !matches.isEmpty)
             let account = matches.first ?? Account(name: name, institution: institution, kind: kind, balance: 0)
             let parser: any TransactionParser
-            switch format { case "Bank": parser = BankCSVParser(); case "Credit union": parser = CreditUnionParser(); case "Brokerage": parser = BrokerageCSVParser(); default: throw CSVError.invalid("Choose a CSV format.") }
+            switch format { case "Bank": parser = bank; case "Credit union": parser = CreditUnionParser(); case "Brokerage": parser = BrokerageCSVParser(); default: throw CSVError.invalid("Choose a CSV format.") }
             let parsed = try parser.parse(url, accountID: account.id)
             guard !parsed.isEmpty else { throw CSVError.invalid("The export contains no transactions.") }
+            let outstanding = Set(pending.map(\.id))
             let added = try await database.importTransactions(account: account, transactions: parsed)
-            await refresh(); notice = "Imported \(added) of \(parsed.count) transactions. Previously imported rows were skipped. The original file remains unchanged."
+            await refresh()
+            let matched = outstanding.subtracting(pending.map(\.id)).count
+            let summary = matched > 0 ? " Matched \(matched) pending." : ""
+            notice = "Imported \(added) of \(parsed.count) transactions.\(summary) Previously imported rows were skipped. The original file remains unchanged."
         } catch { errorMessage = error.localizedDescription }
     }
     func importPositions(_ snapshot: BrokeragePositionsSnapshot, institution: String, accountName: String, kind: AccountKind) async throws {
@@ -77,10 +99,88 @@ final class AppState: ObservableObject {
         account.balance = snapshot.total
         let positions = snapshot.positions.map { Holding(accountID: account.id, symbol: $0.symbol, name: $0.name, quantity: $0.quantity, costBasis: $0.costBasis, marketPrice: $0.price, currentValue: $0.value) }
         try await database.importBrokeragePositions(account: account, brokerageNumber: snapshot.number, holdings: positions)
-        await refresh(); notice = "Imported \(positions.count) positions. Account value is the sum of the exported positions."
+        await refresh()
+        await loadPortfolio()
+        marketStatus = nil
+        notice = "Imported \(positions.count) positions. Account value is the sum of the exported positions."
+    }
+    func addInvestmentHistory(_ batch: InvestmentHistoryImport, accountID: UUID) async throws -> Int {
+        let added = try await database.addInvestmentHistory(batch, accountID: accountID)
+        await loadPortfolio()
+        return added
+    }
+
+    func removeInvestmentTrade(_ trade: InvestmentTrade) async throws {
+        try await database.removeInvestmentTrade(trade)
+        await loadPortfolio()
+    }
+
+    private func loadPortfolio() async {
+        do {
+            portfolio = try await database.portfolioData(symbols: Set(holdings.compactMap(\.ticker)))
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func refreshMarket(symbols: Set<String>, quotesOnly: Bool = false) async {
+        guard !refreshingMarket else { return }
+        refreshingMarket = true
+        marketStatus = nil
+        defer { refreshingMarket = false }
+        do {
+            let result = try await MarketDataClient().refresh(symbols: symbols, quotesOnly: quotesOnly)
+            try Task.checkCancellation()
+            try await database.saveMarketData(Array(result.securities.values))
+            await loadPortfolio()
+            var warnings: [String] = []
+            if !result.failed.isEmpty {
+                warnings.append("Unable to update " + result.failed.joined(separator: ", ") + ". Using saved values where available.")
+            }
+            let missing = result.securities.values.filter { $0.history.count < 2 }.map(\.symbol).sorted()
+            if !quotesOnly && !missing.isEmpty { warnings.append("No new history for " + missing.joined(separator: ", ") + ".") }
+            if !result.missingProfiles.isEmpty {
+                warnings.append("No new classification data for " + result.missingProfiles.joined(separator: ", ") + ".")
+            }
+            marketStatus = warnings.isEmpty ? nil : warnings.joined(separator: " ")
+        } catch is CancellationError {
+            return
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func saveAllocation(_ preferences: AllocationPreferences) async throws {
+        try await database.saveAllocation(preferences)
+        portfolio.preferences = preferences
     }
 }
 
 enum ImportFormat {
     static let categories = ["Bank", "Credit union", "Brokerage"]
+}
+
+extension AppState {
+    func syncTransactions() async -> String {
+        guard isUnlocked, !syncingMail else { return "Unlock Shepherd or wait for the current sync." }
+        syncingMail = true
+        defer { syncingMail = false }
+        do {
+            guard let grant = try GmailKeychain.load(), let rules = grant.rules else {
+                throw GmailError("Set up transaction sync in Security → Gmail first.")
+            }
+            try rules.validate(accounts: accounts)
+            let batch = try await EmailAlertService().transactions(grant, rules: rules)
+            try Task.checkCancellation()
+            guard isUnlocked, let current = try GmailKeychain.load(), current.email == grant.email,
+                  current.rules == rules, current.refresh == grant.refresh else {
+                throw GmailError("Gmail settings changed. Sync again.")
+            }
+            let count = try await database.addPending(batch.items)
+            pending = try await database.pendingReviews()
+            var status = "Checked \(batch.scanned) messages. Added \(count) transactions. Skipped \(batch.items.count - count) duplicates."
+            if batch.skipped > 0 || batch.ambiguous > 0 {
+                status += " Left out \(batch.skipped) unmatched messages and \(batch.ambiguous) unclear rows. Check the original alerts."
+            }
+            if batch.deliveryDates > 0 { status += " Used the email date for \(batch.deliveryDates) purchases." }
+            return status
+        } catch is URLError { return "Unable to contact Gmail. Check your connection and try again." }
+        catch { return error.localizedDescription }
+    }
 }

@@ -6,10 +6,13 @@ struct TransactionsView: View {
     @EnvironmentObject private var state: AppState
     @Binding var query: String
     @FocusState private var searching: Bool
+    @State private var bank = BankCSVParser()
     @State private var institution = "Bank"
     @State private var existingInstitution: String?
     @State private var accountName = ""
     @State private var kind: AccountKind = .checking
+    @State private var syncSetup = false
+    @State private var showingPending = false
     @State private var showingImport = false
     @State private var inboxSelection: URL?
 
@@ -24,11 +27,18 @@ struct TransactionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             PageHeader(title: "Transactions") {
+                Button(state.syncingMail ? "Syncing…" : "Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+                    if (try? GmailKeychain.load()?.rules) == nil { syncSetup = true }
+                    else { Task { state.notice = await state.syncTransactions() } }
+                }.disabled(state.syncingMail)
+                if !state.accounts.isEmpty {
+                    Button("Pending (\(state.pending.count))") { showingPending = true }
+                }
                 if !state.transactions.isEmpty { importButton }
             }
             if state.transactions.isEmpty {
                 LedgerPlaceholder(artwork: ShepherdArtwork.statements, title: "Import your first statement",
-                                  detail: "Choose a bank, credit union, or brokerage CSV from your Mac or your Inbox.") {
+                                  detail: "Choose a bank or brokerage CSV from your Mac or your Inbox.") {
                     importButton
                 }
             } else {
@@ -51,6 +61,8 @@ struct TransactionsView: View {
             }
         }
         .padding(26)
+        .sheet(isPresented: $syncSetup) { TransactionSyncView() }
+        .sheet(isPresented: $showingPending) { PendingView() }
         .sheet(isPresented: $showingImport) { importSheet }
     }
 
@@ -78,6 +90,7 @@ struct TransactionsView: View {
         Table(results) {
             TableColumn("Date") { item in
                 Text(item.postedAt, format: .dateTime.month(.abbreviated).day().year())
+                    .environment(\.timeZone, .gmt)
                     .foregroundStyle(ShepherdPalette.secondary)
             }
             .width(min: 85, ideal: 93, max: 105)
@@ -125,9 +138,29 @@ struct TransactionsView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Import transactions").font(.title2.weight(.semibold))
             Picker("CSV format", selection: $institution) {
-                ForEach(ImportFormat.categories, id: \.self) { Text($0) }
+                ForEach(ImportFormat.categories, id: \.self) { Text($0 == "Credit union" ? "Posted activity" : $0).tag($0) }
             }
             .onChange(of: institution) { _, _ in existingInstitution = nil }
+            if institution == "Bank" {
+                DisclosureGroup("Custom bank columns and formats") {
+                    VStack(alignment: .leading) {
+                        Text("Leave blank for automatic detection. Enter header names or column numbers like #2. Use either amount or debit and credit.").font(.caption).fixedSize(horizontal: false, vertical: true)
+                        HStack { TextField("Date", text: $bank.date); TextField("Description", text: $bank.description) }
+                        HStack { TextField("Amount", text: $bank.amount); TextField("Debit/credit indicator", text: $bank.direction) }
+                        HStack { TextField("Debit", text: $bank.debit); TextField("Credit", text: $bank.credit) }
+                        HStack {
+                            Toggle("No header", isOn: $bank.headerless)
+                            Stepper("Skip first \(bank.skip) rows", value: $bank.skip, in: 0...1000)
+                        }
+                        HStack {
+                            Toggle("Day first", isOn: $bank.dayFirst)
+                            Toggle("Decimal comma", isOn: $bank.decimalComma)
+                            Toggle("Reverse amount sign", isOn: $bank.reverseSign)
+                        }
+                        Button("Reset to automatic") { bank = BankCSVParser() }
+                    }.textFieldStyle(.roundedBorder)
+                }
+            }
             LegacyInstitutionPicker(selection: $existingInstitution, category: institution)
             TextField("Account name", text: $accountName)
             Picker("Account type", selection: $kind) {
@@ -159,12 +192,12 @@ struct TransactionsView: View {
         .frame(width: 500)
     }
     private func chooseFile() {
-        let panel = NSOpenPanel(); panel.allowedContentTypes = [.commaSeparatedText]; panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { showingImport = false; Task { await state.importCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind) } }
+        let panel = NSOpenPanel(); panel.allowedContentTypes = [.commaSeparatedText, .tabSeparatedText, .plainText]; panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url { showingImport = false; Task { await state.importCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind, bank: bank) } }
     }
     private func importInbox() {
         guard let url = inboxSelection, state.inboxFiles.contains(url) else { state.errorMessage = "The selected Inbox file is no longer available."; return }
-        showingImport = false; inboxSelection = nil; Task { await state.importCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind) }
+        showingImport = false; inboxSelection = nil; Task { await state.importCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind, bank: bank) }
     }
 }
 
@@ -178,7 +211,7 @@ struct LegacyInstitutionPicker: View {
         let labels = Set(state.accounts.map(\.institution)).subtracting(ImportFormat.categories)
         if !labels.isEmpty {
             Picker("Local institution", selection: $selection) {
-                Text(category).tag(Optional<String>.none)
+                Text(category == "Credit union" ? "Posted activity" : category).tag(Optional<String>.none)
                 ForEach(labels.sorted(), id: \.self) { Text($0).tag(Optional($0)) }
             }
         }

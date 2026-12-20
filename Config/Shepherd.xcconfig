@@ -3,6 +3,9 @@ PRODUCT_BUNDLE_IDENTIFIER = com.localfinance.app
 PRODUCT_NAME = Shepherd Finance
 PRODUCT_MODULE_NAME = LocalFinanceApp
 INFOPLIST_KEY_CFBundleDisplayName = Shepherd Finance
+// Menu-bar apps do not need a Dock icon. The dashboard remains available from
+// the Shepherd menu-bar item.
+INFOPLIST_KEY_LSUIElement = YES
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
 ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor
 

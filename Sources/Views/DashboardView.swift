@@ -4,6 +4,7 @@ import SwiftUI
 struct DashboardView: View {
     @EnvironmentObject private var state: AppState
     @Binding var selection: FinanceSection
+    @State private var showingPending = false
     @State private var balanceSheet = false
     @State private var refreshing = false
 
@@ -33,6 +34,32 @@ struct DashboardView: View {
                     cashFlow: state.transactions.reduce(0) { $0 + $1.amount },
                     accountCount: state.accounts.count
                 )
+                let spending = state.spending
+                if !state.transactions.isEmpty || !state.pending.isEmpty {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Spending · all time").font(.headline)
+                            Text("Includes \(spending.pending.currency) pending").foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(spending.total.currency).font(.title2.bold()).monospacedDigit()
+                    }.shepherdPanel()
+                }
+                if !state.pending.isEmpty {
+                    let today = PendingTransaction.ledgerDay(.now)
+                    let flagged = state.pending.filter { !$0.candidates.isEmpty || $0.isStale(on: today) }.count
+                    let amounts = state.pending.map { $0.item.amount }
+                    Button { showingPending = true } label: {
+                        HStack {
+                            Label("Pending (\(amounts.count))", systemImage: "clock")
+                            Spacer()
+                            if flagged > 0 { Text("\(flagged) to review").foregroundStyle(.orange) }
+                            Text("Out \(amounts.filter { $0 < 0 }.reduce(0, +).magnitude.currency)")
+                            Text("In \(amounts.filter { $0 > 0 }.reduce(0, +).currency)")
+                            Image(systemName: "chevron.right")
+                        }.monospacedDigit().shepherdPanel()
+                    }.buttonStyle(.plain)
+                }
                 if state.accounts.isEmpty && state.transactions.isEmpty {
                     getStarted
                 } else {
@@ -44,16 +71,17 @@ struct DashboardView: View {
             }
             .padding(26)
         }
+        .sheet(isPresented: $showingPending) { PendingView() }
         .sheet(isPresented: $balanceSheet) { CreditUnionBalanceView() }
     }
 
     private var getStarted: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Get started").font(.title2.weight(.semibold))
-            shortcut("Transactions", detail: "Import a bank, credit union, or brokerage statement.",
+            shortcut("Transactions", detail: "Import a bank or brokerage statement.",
                      icon: "doc.badge.plus") { selection = .transactions }
             Divider()
-            shortcut("Credit union balance", detail: "Enter a checking or savings balance.",
+            shortcut("Account balance", detail: "Enter a checking or savings balance.",
                      icon: "building.columns") { balanceSheet = true }
             Divider()
             shortcut("Portfolio", detail: "Review a brokerage positions file before importing your holdings.",
@@ -82,7 +110,7 @@ struct DashboardView: View {
     private var activity: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Text("Daily cash flow").font(.title2.weight(.semibold))
+                Text("Daily posted cash flow").font(.title2.weight(.semibold))
                 Spacer()
                 Button("Transactions") { selection = .transactions }
                     .buttonStyle(.link).foregroundStyle(ShepherdPalette.accent)
@@ -138,7 +166,7 @@ struct DashboardView: View {
                 Divider()
             }
             Button { balanceSheet = true } label: {
-                Label("Set credit union balance…", systemImage: "plus.circle")
+                Label("Set account balance…", systemImage: "plus.circle")
             }
             .buttonStyle(.link)
             .foregroundStyle(ShepherdPalette.accent)
@@ -162,7 +190,7 @@ private struct BalanceBanner: View {
                 .foregroundStyle(.white)
             Spacer(minLength: 12)
             HStack(spacing: 20) {
-                metric("Cash flow · all transactions", value: cashFlow.currency)
+                metric("Cash flow · posted", value: cashFlow.currency)
                 Rectangle().fill(.white.opacity(0.25)).frame(width: 1, height: 34)
                 metric("Accounts", value: accountCount.formatted())
             }

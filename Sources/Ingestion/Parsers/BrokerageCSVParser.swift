@@ -13,16 +13,22 @@ struct BrokerageCSVParser: TransactionParser {
 }
 enum CSVError: LocalizedError { case invalid(String); var errorDescription: String? { if case .invalid(let message) = self { return message }; return nil } }
 enum CSVParser {
-    static func rows(_ file: URL) throws -> [[String]] {
+    static func rows(_ file: URL, detectTabs: Bool = false) throws -> [[String]] {
         let input = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: CharacterSet(charactersIn: "\u{feff}"))
+        let separator: Character = detectTabs && input.split(whereSeparator: { $0.isNewline }).prefix(8).contains {
+            $0.contains("\t") && $0.localizedCaseInsensitiveContains("action") && $0.localizedCaseInsensitiveContains("symbol")
+        } ? "\t" : ","
+        return try split(input, separator: separator)
+    }
+    static func split(_ input: String, separator: Character) throws -> [[String]] {
         var rows: [[String]] = []; var row: [String] = []; var field = ""; var quoted = false; var iterator = input.makeIterator(); var pending: Character?
         while let c = pending ?? iterator.next() {
             pending = nil
             if c == "\"" {
                 if quoted { if let next = iterator.next() { if next == "\"" { field.append("\"") } else { quoted = false; pending = next } } else { quoted = false } }
                 else if field.isEmpty { quoted = true } else { throw CSVError.invalid("Unexpected quote in CSV.") }
-            } else if !quoted && c == "," { row.append(field); field = "" }
-            else if !quoted && (c == "\n" || c == "\r\n") { row.append(field); rows.append(row); row = []; field = "" }
+            } else if !quoted && c == separator { row.append(field); field = "" }
+            else if !quoted && (c == "\n" || c == "\r\n" || c == "\r") { row.append(field); rows.append(row); row = []; field = "" }
             else { field.append(c) }
         }
         guard !quoted else { throw CSVError.invalid("Unclosed quoted field.") }

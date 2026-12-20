@@ -10,7 +10,7 @@ struct CreditUnionBalanceView: View {
     private var accounts: [Account] { state.accounts.filter { $0.institution == "Credit union" || $0.kind == .checking || $0.kind == .savings } }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Credit union balance").font(.title2)
+            Text("Account balance").font(.title2)
             Picker("Account", selection: $accountID) {
                 Text("New account").tag(Optional<UUID>.none)
                 ForEach(accounts) { account in Text("\(account.name) (\(account.institution))").tag(Optional(account.id)) }
@@ -20,7 +20,7 @@ struct CreditUnionBalanceView: View {
             }
             if accountID == nil { TextField("Account name", text: $name); Picker("Type", selection: $kind) { Text("Checking").tag(AccountKind.checking); Text("Savings").tag(AccountKind.savings) } }
             TextField("Current balance (e.g. 1234.56)", text: $balance)
-            Text("Enter the balance shown by your credit union. Transactions do not update this balance automatically.").foregroundStyle(.secondary)
+            Text("Enter the balance shown by your institution. Transactions do not update this balance automatically.").foregroundStyle(.secondary)
             HStack { Button("Cancel") { dismiss() }; Spacer(); Button("Save balance") { Task { await save() } } }
         }.padding().frame(width: 480)
     }

@@ -9,6 +9,7 @@ struct SecurityView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeader(title: "Security") { EmptyView() }
+                GmailConnectionView()
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 12) {
                         Image(systemName: "key.fill")

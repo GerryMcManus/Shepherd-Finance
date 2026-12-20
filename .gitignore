@@ -60,3 +60,6 @@ build/
 .swiftpm/
 PreservedFiles/
 Branding/
+
+client_secret*.json
+credentials.json
