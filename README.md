@@ -11,10 +11,10 @@
 | View | What you can do |
 | --- | --- |
 | Dashboard | Filter by date preset, custom range, or account to inspect recorded and historical net worth, monthly income vs. expenses, category drill-downs, savings rate, emergency runway, transfers, pending items, and balance exceptions. Set a checking or savings balance manually. |
-| Transactions | Import bank and brokerage CSV files or a whole folder from one screen. Search by merchant or category. Select rows and choose **Set category…** to classify them. |
+| Transactions | Import bank and brokerage CSV files or a whole folder from one screen. Search by merchant or category. Select rows and choose **Set category…** to classify them. Review suggestions from merchant memories you saved. |
 | Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. |
-| Analyst | Ask about spending, balances, runway or investments. Shepherd calculates common answers with the dashboard’s rules and shows the evidence. Other questions use one read-only query. |
-| Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. |
+| Analyst | Ask about spending, balances, runway or investments. Shepherd calculates common answers with the dashboard’s rules and shows the evidence. Other questions use one read-only query. Ask it to refile transactions or remember something, then approve the preview. |
+| Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. Manage memories, and review or undo category and transfer changes. |
 
 ## Shared financial calculations
 
@@ -97,13 +97,17 @@ Press **⌘Return** or **Ask**. The model shown with the answer handles SQL, any
 
 **Full reviews.** Broad questions, such as whether to buy a second property, need your approval first. Shepherd shows what it would read, which accounts and which dates. Choose **Conduct full review**, **Use current overview** or **Cancel**. Approval covers that question once. It ends when the answer is ready, after 10 minutes, or when you stop, change threads, ask something else or quit. A new or changed account needs a new approval. Queries that combine transactions with holdings need the same approval, which the database checks before returning any rows. Reviews describe what is recorded and are not financial advice.
 
-The analyst sends your question and the approved schema to `127.0.0.1:11434`. A separate read-only SQLCipher connection allows one SELECT over approved fields in accounts, posted transactions, holdings and categories. Import source IDs, account links, private tables and schema inspection are excluded. A malformed query can get one repair with generic guidance. Stop interrupts a running ledger query.
+**Changes you approve.** Ask Shepherd to refile transactions, for example “Categorize Green Market as Groceries” or “Mark Zed Person as a transfer”. It shows every transaction, the old and new values, and the effect on spending or income. Nothing changes until you choose **Apply**. Replying “yes” in the chat does nothing. If the ledger changed after the preview, Shepherd refuses and offers **Update preview**. **Undo** restores the old values unless those transactions changed again. **Security → Change history** lists these changes and those made with **Set category…**. Shepherd can’t move money, make payments or trade.
+
+**Memories you approve.** Say “Remember that I’m paid on the 15th”, or add a memory under **Security → Memory**. Only saved memories are used, in every chat, until you stop using, delete or let them expire. If a new one may disagree with an old one, you choose which to keep. “Always categorize Green Market as Groceries” saves a merchant memory. It suggests a category for uncategorized transactions, and you still approve each change. Shepherd refuses text that looks like a password or an account number. Deleting a chat offers to delete the memories that came from it.
+
+The analyst sends your question, any saved memories and the approved schema to `127.0.0.1:11434`. A separate read-only SQLCipher connection allows one SELECT over approved fields in accounts, posted transactions, holdings and categories. Import source IDs, account links, private tables and schema inspection are excluded. A malformed query can get one repair with generic guidance. Stop interrupts a running ledger query.
 
 Each read has a two-second budget and a five-million SQLite instruction budget, checked during execution. **View data** retains up to 500 complete rows within 128 KiB of JSON. If the result exceeds either limit, Shepherd labels it partial and skips the model summary. Ask for a total or narrow the date range. An unavailable value (NULL) is distinct from zero and from no matching rows.
 
 For summaries, the selected local model receives the question, executed SQL and up to 50 whole rows within 8,000 bytes of JSON. Sampled summaries are labeled. These limits apply in every runtime mode. Check **View SQL** for filters and any model-selected LIMIT before relying on an answer.
 
-Conversations and per-turn evidence (**View data** and **View SQL**) are saved in the encrypted database with your ledger, isolated per thread with no automatic cross-chat memory. Use the **Conversations** sidebar (or sheet in narrow windows) to start a **New chat**, search, rename, delete, or **Retry** a turn. Follow-up questions resolve dates and filters within the active thread’s bounded context and ask for clarification when a purchase, period, or referent is ambiguous. When the ledger changes after a turn ran, Shepherd marks that turn as potentially stale until you retry it.
+Conversations and per-turn evidence (**View data** and **View SQL**) are saved in the encrypted database with your ledger, isolated per thread. Only memories you saved carry over to other chats. Use the **Conversations** sidebar (or sheet in narrow windows) to start a **New chat**, search, rename, delete, or **Retry** a turn. Follow-up questions resolve dates and filters within the active thread’s bounded context and ask for clarification when a purchase, period, or referent is ambiguous. When the ledger changes after a turn ran, Shepherd marks that turn as potentially stale until you retry it.
 
 **Upgrading an existing installation?** Keep the original signing team and bundle identifier to preserve Keychain access. The app still uses the internal name `LocalFinanceApp` for its storage and key identity.
 
@@ -167,7 +171,7 @@ If you lose the original key and cannot decrypt a matching key backup, the datab
 
 ## Tests
 
-Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, and read-only queries.
+Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, read-only queries, change approval and undo, and memories.
 
 To check an installed local model with a fictional account, run `TEST_LOCAL_QWEN=1 TEST_QWEN_MODEL=qwen3.5:9b swift test --build-system native --filter AnalystTests.testLocalQwenWithSyntheticAccount`. Substitute the exact installed tag to check another model.
 

@@ -116,26 +116,62 @@ struct ReviewAuthorization: Sendable {
 }
 
 enum ReviewPolicy {
+    private static let property = "Buying property depends on your cash, debts, income, spending and investments together."
+    private static let retirement = "Retirement depends on your savings, investments, debts and yearly spending together."
+    private static let wholePicture = "This asks for your whole financial picture."
+
     /// Why a question needs the whole financial picture, or nil when a targeted read is enough.
-    static func reason(for question: String) -> String? {
-        let text = question.lowercased()
-        func matches(_ pattern: String) -> Bool { text.range(of: pattern, options: .regularExpression) != nil }
-        let home = #"(house|home|property|condo|apartment|cabin)\b(?! (depot|goods|insurance|improvement))"#
-        if matches(#"\b(buy|buying|purchase|purchasing|afford)\b.{0,30}\b(a|an|another|second|new|first|investment|rental|vacation)\s+(\w+\s+){0,2}"# + home)
-            || matches(#"\b(second|rental|investment) property\b"#) {
-            return "Buying property depends on your cash, debts, income, spending and investments together."
-        }
-        if matches(#"\b(can|could|when|should|ready to|able to)\b.{0,25}\bretire\b"#) {
-            return "Retirement depends on your savings, investments, debts and yearly spending together."
-        }
-        if matches(#"\bfull (financial )?(review|analysis|audit|picture|checkup|check-up)\b"#)
-            || matches(#"\b(review|analy[sz]e|assess|audit|evaluate)\b.{0,20}\b(finances|financial (situation|life|picture|health)|everything|all my (money|accounts))\b"#)
-            || matches(#"\bfinancial (health|review|checkup|check-up|plan)\b"#)
-            || matches(#"\b(everything|all) about my (money|finances)\b"#) {
-            return "This asks for your whole financial picture."
-        }
+    /// Earlier questions only say what “it” means. They never carry an approval forward.
+    static func reason(for question: String, after earlier: [String] = []) -> String? {
+        let text = normalize(question)
+        return decisionReason(text) ?? followUpReason(text, after: earlier) ?? (asksForWholePicture(text) ? wholePicture : nil)
+    }
+
+    private static func normalize(_ question: String) -> String {
+        question.lowercased().replacingOccurrences(of: "’", with: "'")
+    }
+
+    private static func matches(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// A choice being weighed, not a question about what already happened.
+    private static let weighing = #"\b((can|could|should|may|would|will) (i|we)|(would|will|could|might) (?!you\b)|what if|what happens if|if (i|we)|afford\w*|affect|impact|good idea|worth it|ready to|able to|thinking (about|of)|consider(ing)?|planning (to|on)|want to)"#
+
+    /// A home someone might take on. Everyday phrases such as “home insurance” are not one.
+    private static let home = #"(house|home|property|condo|apartment|cabin|townhouse)\b(?! (depot|goods|insurance|improvements?|office|repairs?|maintenance|security|decor|supplies|warranty|spending|expenses?|costs?|category|breakdown|total|transactions|purchases|plants?)\b)"#
+
+    private static func decisionReason(_ text: String) -> String? {
+        let buying = #"\b(buy|buying|purchase|purchasing|afford|affording)\b.{0,30}\b(a|an|another|second|2nd|new|first|investment|rental|vacation)\s+(\w+\s+){0,2}"#
+        let candidate = #"\b(a|an|another|second|2nd|third|new|bigger|first|investment|rental|vacation|holiday)\s+((second|2nd|third|new|bigger|first|investment|rental|vacation|holiday)\s+)?"#
+        if matches(text, buying + home) || (matches(text, weighing) && matches(text, candidate + home)) { return property }
+        let looksUpRecords = #"\b(show|list|find|spend|spent|pay|paid|transactions?|charges)\b"#
+        if matches(text, #"\b(second|rental|investment) property\b"#), !matches(text, looksUpRecords) { return property }
+        if matches(text, #"\b(can|could|when|should|ready to|able to|afford to)\b.{0,25}\bretire\b"#) { return retirement }
         return nil
     }
+
+    private static func asksForWholePicture(_ text: String) -> Bool {
+        matches(text, #"\bfull (financial )?(review|analysis|audit|picture|checkup|check-up)\b"#)
+            || matches(text, #"\b(review|analy[sz]e|assess|audit|evaluate)\b.{0,20}\b(finances|financial (situation|life|picture|health)|everything|all my (money|accounts))\b"#)
+            || matches(text, #"\bfinancial (health|review|checkup|check-up|plan)\b"#)
+            || matches(text, #"\b(overall|entire|whole) (finances|financial (situation|life|picture|position))\b"#)
+            || matches(text, #"\b(everything|all) about my (money|finances)\b"#)
+    }
+
+    /// “Would it affect my savings?” is still about the home or retirement asked about just before.
+    private static func followUpReason(_ text: String, after earlier: [String]) -> String? {
+        let asksToLook = #"\b(show|see|list|include|included|mean|break down|breakdown)\b"#
+        guard refersBack(text), matches(text, weighing), !matches(text, asksToLook) else { return nil }
+        var topic: String?
+        for question in earlier.map(normalize) {
+            if let reason = decisionReason(question) { topic = reason }
+            else if !refersBack(question) { topic = nil }
+        }
+        return topic
+    }
+
+    private static func refersBack(_ text: String) -> Bool { matches(text, #"\b(it|that|this|one)\b(?! (month|week|year|quarter)\b)"#) }
 
     /// Blocks a typed read that would hand over most of the ledger at once.
     static func reason(for request: FinancialToolRequest, scope: LedgerDateScope) -> String? {

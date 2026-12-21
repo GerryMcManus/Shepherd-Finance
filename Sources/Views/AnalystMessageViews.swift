@@ -36,17 +36,19 @@ struct AnswerView<Review: View>: View {
     let isStale: Bool
     let canRetry: Bool
     let retry: () -> Void
+    var memoryChanged = false
     @ViewBuilder var review: Review
+    @State private var showsDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if isStale {
-                Label("Your ledger changed after this answer. Retry to refresh it.", systemImage: "exclamationmark.triangle")
+                Label("\(memoryChanged ? "A memory this answer used" : "Your ledger") changed after this answer. Retry to refresh it.", systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
             switch turn.status {
-            case .reviewRequired:
+            case .reviewRequired, .proposal:
                 review
             case .failed:
                 HStack(alignment: .center, spacing: 16) {
@@ -62,37 +64,57 @@ struct AnswerView<Review: View>: View {
             }
             if turn.status == .completed {
                 if let chart = AnswerChart(turn: turn) { AnswerChartView(chart: chart) }
-                sources
+                caveats
             }
-            footer
+            VStack(alignment: .leading, spacing: 10) {
+                footer
+                if hasDetails, showsDetails { details }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private var sources: some View {
-        if !turn.evidence.isEmpty {
-            ToolEvidenceView(evidence: turn.evidence)
-        } else if !turn.sql.isEmpty {
+    private var hasDetails: Bool {
+        turn.status == .completed && !(turn.evidence.isEmpty && turn.rows.isEmpty && turn.sql.isEmpty)
+    }
+
+    /// These change how far to trust the answer, so they stay visible while the details are closed.
+    @ViewBuilder private var caveats: some View {
+        if let warning = ToolEvidenceView.warning(turn.evidence) {
+            Label(warning, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if turn.evidence.isEmpty, !turn.sql.isEmpty {
             Label("Custom read. This total may differ from your dashboard.", systemImage: "info.circle")
                 .font(.caption)
                 .foregroundStyle(ShepherdPalette.secondary)
         }
-        if !turn.rows.isEmpty {
-            DisclosureGroup(turn.truncated ? "View data (\(turn.rows.count) · partial)" : "View data (\(turn.rows.count))") {
-                Group {
-                    if turn.evidence.isEmpty { customRows } else { ToolRowsView(rows: turn.rows) }
-                }
-                .padding(.top, 8)
-            }
-        }
-        if !turn.sql.isEmpty {
-            DisclosureGroup("View SQL") {
-                Text(turn.sql).font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !turn.evidence.isEmpty { ToolEvidenceView(evidence: turn.evidence) }
+            if !turn.rows.isEmpty {
+                DisclosureGroup(turn.truncated ? "Data (\(turn.rows.count) · partial)" : "Data (\(turn.rows.count))") {
+                    Group {
+                        if turn.evidence.isEmpty { customRows } else { ToolRowsView(rows: turn.rows) }
+                    }
                     .padding(.top, 8)
+                }
+            }
+            if !turn.sql.isEmpty {
+                DisclosureGroup("SQL") {
+                    Text(turn.sql).font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 8)
+                }
             }
         }
+        .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .shepherdPanel(padding: 14)
     }
 
     private var customRows: some View {
@@ -115,7 +137,18 @@ struct AnswerView<Review: View>: View {
                 .labelStyle(.iconOnly)
                 .disabled(!canRetry)
                 .help("Retry")
-            Text(caption).lineLimit(1)
+            if hasDetails {
+                Button { showsDetails.toggle() } label: {
+                    HStack(spacing: 4) {
+                        Text(turn.evidence.isEmpty ? "Details" : "Calculated by Shepherd").fontWeight(.medium)
+                        Image(systemName: showsDetails ? "chevron.up" : "chevron.down").imageScale(.small)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .help(showsDetails ? "Hide details" : "Show how this was calculated and the data behind it")
+                .accessibilityValue(showsDetails ? "Expanded" : "Collapsed")
+            }
+            Text(caption).lineLimit(1).truncationMode(.middle)
         }
         .buttonStyle(.borderless)
         .font(.caption)
@@ -123,9 +156,7 @@ struct AnswerView<Review: View>: View {
     }
 
     private var caption: String {
-        var parts: [String] = []
-        if turn.status == .completed, !turn.evidence.isEmpty { parts.append("Calculated by Shepherd") }
-        parts += [turn.model, turn.mode.rawValue]
+        var parts = [turn.model, turn.mode.rawValue]
         if let elapsed = turn.elapsedMilliseconds {
             parts.append("\((Double(elapsed) / 1000).formatted(.number.precision(.fractionLength(1)))) s")
         }

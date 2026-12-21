@@ -331,6 +331,21 @@ final class VerifiedToolsPhase08Tests: XCTestCase {
         XCTAssertNil(AnswerChart(evidence: mixed))
     }
 
+    func testAnswerShowsOneCombinedWarning() {
+        let runner = FinancialToolRunner(read: LedgerSnapshotRead(snapshot: Fixture().snapshot, revision: 1), policy: Fixture.policy, now: Fixture.today)
+        var balances = runner.run(FinancialToolRequest(tool: .balances)).evidence
+        var runway = runner.run(FinancialToolRequest(tool: .runway)).evidence
+        var spending = runner.run(FinancialToolRequest(tool: .spending, period: .previousMonth)).evidence
+        (balances.hasStaleInputs, runway.hasStaleInputs, spending.hasStaleInputs) = (true, true, false)
+        spending.completeness = .complete
+        XCTAssertNil(ToolEvidenceView.warning([spending]))
+        XCTAssertEqual(ToolEvidenceView.warning([balances]), "Some of these values may be out of date.")
+        XCTAssertEqual(ToolEvidenceView.warning([balances, spending, runway]),
+                       "Recorded balances and Emergency runway: Some of these values may be out of date.")
+        spending.completeness = .partial
+        XCTAssertEqual(ToolEvidenceView.warning([balances, spending])?.split(separator: "\n").count, 2)
+    }
+
     // MARK: Numbers are checked before display
 
     @MainActor

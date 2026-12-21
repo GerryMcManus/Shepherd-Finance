@@ -8,7 +8,7 @@ enum DatabaseError: LocalizedError {
 
 actor DatabaseManager {
     static let shared = DatabaseManager()
-    private var writer: DatabasePool?
+    private(set) var writer: DatabasePool?
     private var reader: LedgerReader?
     private let directory: URL
     init(directory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("LocalFinanceApp")) { self.directory = directory }
@@ -260,6 +260,7 @@ actor DatabaseManager {
                 }
             }
         }
+        migrator.registerMigration("v11_memory_proposals", migrate: Self.createProposalTables)
         try migrator.migrate(db)
         let ro = try LedgerReader(path: path, key: key)
         writer = db; reader = ro
@@ -280,7 +281,7 @@ actor DatabaseManager {
         Account(id: UUID(uuidString: r["id"])!, name: r["name"], institution: r["institution"], kind: AccountKind(rawValue: r["kind"])!, balance: Decimal(string: r["balance"])!, isActive: r["isActive"])
     }
 
-    private static func transaction(_ r: Row) -> Transaction {
+    static func transaction(_ r: Row) -> Transaction {
         Transaction(id: UUID(uuidString: r["id"])!, accountID: UUID(uuidString: r["accountID"])!, postedAt: Date(timeIntervalSince1970: r["postedAt"]), merchant: r["merchant"], amount: Decimal(string: r["amount"])!, category: r["category"], memo: r["memo"], sourceID: r["sourceID"], needsReview: r["needsReview"], isTransfer: r["isTransfer"])
     }
     func fetchHoldings() throws -> [Holding] {
@@ -634,6 +635,8 @@ extension DatabaseManager {
             let tables = [
                 "analyst_turns",
                 "analyst_threads",
+                "change_proposals",
+                "memories",
                 "transfer_candidates",
                 "balance_observations",
                 "import_batch_items",
@@ -752,7 +755,10 @@ extension DatabaseManager: ConversationStore {
                     elapsedMilliseconds: row["elapsed_ms"],
                     createdAt: Date(timeIntervalSince1970: row["created_at"]),
                     updatedAt: Date(timeIntervalSince1970: row["updated_at"]),
-                    evidence: (row["evidence_json"] as Data?).flatMap { try? decoder.decode([ToolEvidence].self, from: $0) } ?? []
+                    evidence: (row["evidence_json"] as Data?).flatMap { try? decoder.decode([ToolEvidence].self, from: $0) } ?? [],
+                    proposalID: (row["proposal_id"] as String?).flatMap(UUID.init(uuidString:)),
+                    memoryID: (row["memory_id"] as String?).flatMap(UUID.init(uuidString:)),
+                    memoryRevision: row["memory_revision"]
                 )
             }
         }
@@ -796,9 +802,10 @@ extension DatabaseManager: ConversationStore {
                 INSERT INTO analyst_turns (
                     id, thread_id, sequence, question, answer, status, model, mode,
                     sql, rows_json, truncated, resolved_scope_json, ledger_revision,
-                    elapsed_ms, created_at, updated_at, evidence_json
+                    elapsed_ms, created_at, updated_at, evidence_json,
+                    proposal_id, memory_id, memory_revision
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     question = excluded.question,
                     answer = excluded.answer,
@@ -812,6 +819,9 @@ extension DatabaseManager: ConversationStore {
                     ledger_revision = excluded.ledger_revision,
                     elapsed_ms = excluded.elapsed_ms,
                     evidence_json = excluded.evidence_json,
+                    proposal_id = excluded.proposal_id,
+                    memory_id = excluded.memory_id,
+                    memory_revision = excluded.memory_revision,
                     updated_at = excluded.updated_at
                 """, arguments: [
                     turn.id.uuidString,
@@ -830,7 +840,10 @@ extension DatabaseManager: ConversationStore {
                     turn.elapsedMilliseconds,
                     turn.createdAt.timeIntervalSince1970,
                     turn.updatedAt.timeIntervalSince1970,
-                    evidenceData
+                    evidenceData,
+                    turn.proposalID?.uuidString,
+                    turn.memoryID?.uuidString,
+                    turn.memoryRevision
                 ])
 
             try db.execute(sql: """
@@ -861,6 +874,7 @@ extension DatabaseManager: ConversationStore {
     func deleteConversationThread(id: UUID) async throws {
         guard let writer else { throw DatabaseError.locked }
         try await writer.write { db in
+            try Self.detachChanges(db, threadID: id)
             try db.execute(sql: "DELETE FROM analyst_threads WHERE id = ?", arguments: [id.uuidString])
         }
     }
@@ -1365,7 +1379,7 @@ extension DatabaseManager {
             ])
     }
 
-    private static func readTransferCandidates(_ db: Database) throws -> [TransferCandidate] {
+    static func readTransferCandidates(_ db: Database) throws -> [TransferCandidate] {
         try Row.fetchAll(db, sql: "SELECT * FROM transfer_candidates ORDER BY created_at DESC").map { row in
             guard let id = UUID(uuidString: row["id"]),
                   let kind = TransferCandidateKind(rawValue: row["kind"]),
@@ -1562,19 +1576,7 @@ extension DatabaseManager {
         let label = name.map(TransactionClassifier.canonicalLabel)
         guard label?.isEmpty != true else { throw CSVError.invalid("Enter a category name.") }
         try await writer.write { db in
-            if let label, let group {
-                try db.execute(sql: """
-                    INSERT INTO categories (name, parent_group) VALUES (?, ?)
-                    ON CONFLICT(name) DO UPDATE SET parent_group = excluded.parent_group
-                    """, arguments: [label, group.rawValue])
-            }
-            for id in transactionIDs {
-                try db.execute(sql: "UPDATE transactions SET category = ?, needsReview = ? WHERE id = ?",
-                               arguments: [label, label == nil, id.uuidString])
-                guard db.changesCount == 1 else {
-                    throw CSVError.invalid("A selected transaction is no longer in the ledger. Refresh and try again.")
-                }
-            }
+            try Self.applyManualCategory(db, label: label, group: group, ids: transactionIDs)
         }
     }
 

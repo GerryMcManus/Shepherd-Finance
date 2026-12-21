@@ -21,10 +21,11 @@ enum FinanceSection: String, CaseIterable, Identifiable {
 }
 
 struct MainView: View {
+    @EnvironmentObject private var state: AppState
     @State var selection = FinanceSection.dashboard
     // Keep work in progress when moving between sections.
     @State private var search = ""
-    @State private var analyst = AnalystSession(toolbox: .live)
+    @State private var analyst = AnalystSession(toolbox: .live, changes: DatabaseManager.shared)
 
     var body: some View {
         HStack(spacing: 0) {
@@ -34,7 +35,7 @@ struct MainView: View {
                 case .dashboard: DashboardView(selection: $selection, transactionQuery: $search)
                 case .transactions: TransactionsView(query: $search)
                 case .portfolio: PortfolioView()
-                case .analyst: AnalystChatView(session: analyst)
+                case .analyst: AnalystChatView(session: analyst, ledgerChanged: { await state.refresh() })
                 case .security: SecurityView()
                 }
             }

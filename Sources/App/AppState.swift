@@ -13,6 +13,9 @@ final class AppState: ObservableObject {
     @Published var transferCandidates: [TransferCandidate] = []
     @Published var importBatches: [ImportBatchRecord] = []
     @Published var categories: [LedgerCategoryRecord] = []
+    /// Uncategorized rows covered by approved merchant memories. Nothing is applied without the user.
+    @Published private(set) var suggestedChanges: [ChangeProposal] = []
+    private var hiddenSuggestions: Set<UUID> = []
     private var importScopes: [URL] = []
     @Published var marketStatus: String?
     @Published private(set) var refreshingMarket = false
@@ -36,6 +39,7 @@ final class AppState: ObservableObject {
             importBatches = try await database.fetchImportBatches()
             categories = try await database.fetchCategories()
             await loadPortfolio()
+            await refreshSuggestions()
             isUnlocked = true
             do { try inbox.start { [weak self] in self?.refreshInbox() } } catch { errorMessage = "Unable to watch Inbox: \(error.localizedDescription)" }
         } catch { errorMessage = error.localizedDescription }
@@ -76,7 +80,22 @@ final class AppState: ObservableObject {
             importBatches = try await database.fetchImportBatches()
             categories = try await database.fetchCategories()
         } catch { errorMessage = error.localizedDescription }
+        await refreshSuggestions()
     }
+
+    func refreshSuggestions() async {
+        guard let memories = try? await database.fetchMemories(), memories.contains(where: { $0.status == .approved && $0.kind == .merchantCategory }),
+              let read = try? await database.readLedgerSnapshot() else { suggestedChanges = []; return }
+        suggestedChanges = ChangePlanner(read: read, policy: FinancialCalculationPolicy(), now: Date()).suggestions(from: memories)
+            .filter { $0.memoryID.map { !hiddenSuggestions.contains($0) } ?? true }
+    }
+
+    /// Hides one suggestion until Shepherd is opened again. The memory stays.
+    func hideSuggestion(_ proposal: ChangeProposal) {
+        if let id = proposal.memoryID { hiddenSuggestions.insert(id) }
+        suggestedChanges.removeAll { $0.memoryID == proposal.memoryID }
+    }
+
     /// Saves today's balance. For cards and loans, `amount` is what the user owes.
     func saveBalance(name: String, kind: AccountKind, amount: Decimal, existingID: UUID?) async throws {
         let account: Account
@@ -210,7 +229,8 @@ final class AppState: ObservableObject {
             importBatches = []
             categories = []
             marketStatus = nil
-            notice = "All accounts, transactions, holdings, reconciliation records, and saved conversations have been cleared."
+            suggestedChanges = []
+            notice = "All accounts, transactions, holdings, reconciliation records, saved conversations, memories and change history have been cleared."
         } catch {
             errorMessage = error.localizedDescription
         }

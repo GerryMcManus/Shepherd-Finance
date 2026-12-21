@@ -14,6 +14,15 @@ final class AnalystSession {
     private let executeReview: SQLAnalystService.Execute
     private let toolbox: FinancialToolbox?
     private let reviewGate: ReviewGate
+    private let changes: (any ChangeStore)?
+    /// Previews and suggestions shown in this thread, as they are saved now.
+    private(set) var proposals: [UUID: ChangeProposal] = [:]
+    private(set) var memories: [ApprovedMemory] = []
+    /// Why the last decision on a card did not go through, by proposal or memory.
+    private(set) var changeErrors: [UUID: String] = [:]
+    private(set) var memoryConflicts: Set<UUID> = []
+    private(set) var deciding = false
+    private(set) var currentMemoryRevision: Int64 = 0
     /// The one review waiting for an answer. It is kept in memory only.
     private(set) var pendingReview: (turnID: UUID, request: ReviewRequest)?
 
@@ -62,8 +71,10 @@ final class AnalystSession {
         clock: @escaping @Sendable () -> Date = { Date() },
         historyBudgetOverride: Int? = nil,
         toolbox: FinancialToolbox? = nil,
-        executeReview: @escaping SQLAnalystService.Execute = SQLAnalystService.readLedgerForReview
+        executeReview: @escaping SQLAnalystService.Execute = SQLAnalystService.readLedgerForReview,
+        changes: (any ChangeStore)? = nil
     ) {
+        self.changes = changes
         self.toolbox = toolbox
         self.executeReview = executeReview
         reviewGate = ReviewGate(clock: clock)
@@ -175,7 +186,70 @@ final class AnalystSession {
     }
 
     func isTurnStale(_ turn: ConversationTurn) -> Bool {
-        turn.isStale(currentRevision: currentLedgerRevision)
+        turn.isStale(currentRevision: currentLedgerRevision) || usesChangedMemory(turn)
+    }
+
+    func usesChangedMemory(_ turn: ConversationTurn) -> Bool {
+        turn.memoryRevision.map { $0 != currentMemoryRevision } ?? false
+    }
+
+    // MARK: - Changes & memories
+
+    /// Reads what was decided, here or in Security, for the cards in this thread.
+    func loadChanges() async {
+        guard let changes else { return }
+        if let revision = try? await changes.memoryContext().revision { currentMemoryRevision = revision }
+        memories = (try? await changes.fetchMemories()) ?? []
+        let ids = Set(turns.compactMap(\.proposalID))
+        let found = ids.isEmpty ? [] : (try? await changes.fetchProposals(ids: ids)) ?? []
+        proposals = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func replacedRule(for proposal: ChangeProposal) -> ApprovedMemory? {
+        guard case .category(let category?) = proposal.change, let merchant = proposal.selection?.merchant else { return nil }
+        return ApprovedMemory(kind: .merchantCategory, merchant: merchant, category: category).conflicts(in: memories).first
+    }
+
+    /// Approved memories that came from this chat, shown before it is deleted.
+    func memoriesFrom(thread id: UUID) async -> [ApprovedMemory] {
+        guard let changes else { return [] }
+        return ((try? await changes.fetchMemories()) ?? []).filter { $0.threadID == id && $0.status == .approved }
+    }
+
+    /// Runs one decision the user just made. Only buttons on a card call this.
+    private func decide(_ id: UUID, _ action: (any ChangeStore) async throws -> Void) async {
+        guard let changes, !deciding else { return }
+        deciding = true
+        defer { deciding = false }
+        changeErrors[id] = nil; memoryConflicts.remove(id)
+        do { try await action(changes) } catch {
+            changeErrors[id] = error.localizedDescription
+            if case MemoryError.conflict = error { memoryConflicts.insert(id) }
+        }
+        await refreshLedgerRevision()
+        await loadChanges()
+    }
+
+    func applyChange(_ shown: ChangeProposal, group: CategoryGroup?, remember: Bool) async {
+        await decide(shown.id) { _ = try await $0.applyProposal(shown, group: group, remember: remember) }
+    }
+    func declineChange(_ id: UUID) async { await decide(id) { try await $0.declineProposal(id) } }
+    func undoChange(_ id: UUID) async { await decide(id) { _ = try await $0.undoProposal(id) } }
+    func saveMemory(_ memory: ApprovedMemory, conflict: MemoryConflictChoice) async {
+        await decide(memory.id) { try await $0.approveMemory(memory, conflict: conflict) }
+    }
+    func declineMemory(_ id: UUID) async { await decide(id) { try await $0.discardPending(proposal: nil, memory: id) } }
+
+    /// Rebuilds a preview from the current ledger. The user still has to apply the new one.
+    func updateChange(_ old: ChangeProposal) async {
+        guard let toolbox else { return }
+        await decide(old.id) { store in
+            let plan = ChangePlanner(read: try await toolbox.load(), policy: toolbox.policy, now: toolbox.clock()).updated(old)
+            switch plan {
+            case .proposal(let next): try await store.replaceProposal(old.id, with: next)
+            case .message(let text), .unclear(let text): throw CSVError.invalid(text)
+            }
+        }
     }
 
     private func endReview() {
@@ -208,6 +282,7 @@ final class AnalystSession {
         } else {
             turns = inMemoryTurns[id] ?? []
         }
+        await loadChanges()
         syncCurrentPresentationFromTurns()
     }
 
@@ -228,7 +303,8 @@ final class AnalystSession {
         }
     }
 
-    func deleteThread(_ id: UUID) async {
+    func deleteThread(_ id: UUID, forgetting linked: [ApprovedMemory] = []) async {
+        for memory in linked { try? await changes?.deleteMemory(memory.id) }
         deletedThreadIDs.insert(id)
         if activeThreadID == id {
             if working { stop() }
@@ -275,6 +351,7 @@ final class AnalystSession {
             await selectThread(first.id)
         } else if let currentID = activeThreadID, let loaded = try? await store?.fetchConversationTurns(threadID: currentID) {
             turns = loaded
+            await loadChanges()
             syncCurrentPresentationFromTurns()
         }
     }
@@ -504,16 +581,20 @@ final class AnalystSession {
         let answeredRevision = currentLedgerRevision
 
         let budget = historyBudgetOverride ?? ConversationContextBuilder.defaultHistoryBudget(contextTokens: requestSettings.contextTokens)
+        let memory = (try? await changes?.memoryContext()) ?? MemoryContext()
+        guard activeRequest == request, !Task.isCancelled else { return }
         let promptContext = ConversationContextBuilder.build(
             question: questionText,
             turns: priorTurns,
             priorScope: priorScope,
             historyBudgetCharacters: budget,
-            now: resolverNow
+            now: resolverNow,
+            memoryRevision: memory.revision
         )
 
         let service = SQLAnalystService(provider: provider, model: turnModel, settings: requestSettings, mode: turnMode,
-                                        toolbox: toolbox, execute: execute, executeReview: executeReview)
+                                        toolbox: toolbox, memory: memory, offersChanges: changes != nil,
+                                        execute: execute, executeReview: executeReview)
 
         do {
             let output = try await service.answerTurn(question: questionText, context: promptContext, access: access) { [weak self] update in
@@ -523,6 +604,21 @@ final class AnalystSession {
                   !Task.isCancelled,
                   !deletedThreadIDs.contains(targetThread.id),
                   activeThreadID == targetThread.id else { return }
+
+            // Save the preview first, so a card never appears without a record behind it.
+            var preview = output.proposal, suggestion = output.memory
+            preview?.threadID = targetThread.id
+            suggestion?.threadID = targetThread.id
+            if let preview { try await changes?.saveProposal(preview) }
+            if let suggestion { try await changes?.saveSuggestedMemory(suggestion) }
+            if let retryTurnID, let old = turns.first(where: { $0.id == retryTurnID }), old.proposalID != nil || old.memoryID != nil {
+                try? await changes?.discardPending(proposal: old.proposalID, memory: old.memoryID)
+            }
+            guard activeRequest == request, !Task.isCancelled else {
+                try? await changes?.discardPending(proposal: preview?.id, memory: suggestion?.id)
+                return
+            }
+            let memoryRevision = output.usedMemory ? memory.revision : nil
 
             await refreshLedgerRevision()
             let now = clock()
@@ -542,6 +638,9 @@ final class AnalystSession {
                 edited.scope = output.resolvedScope
                 edited.ledgerRevision = output.ledgerRevision ?? answeredRevision
                 edited.evidence = output.evidence
+                edited.proposalID = preview?.id
+                edited.memoryID = suggestion?.id
+                edited.memoryRevision = memoryRevision
                 edited.elapsedMilliseconds = elapsedMs
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -565,12 +664,17 @@ final class AnalystSession {
                     elapsedMilliseconds: elapsedMs,
                     createdAt: now,
                     updatedAt: now,
-                    evidence: output.evidence
+                    evidence: output.evidence,
+                    proposalID: preview?.id,
+                    memoryID: suggestion?.id,
+                    memoryRevision: memoryRevision
                 )
                 turns.append(freshTurn)
                 updatedTurn = freshTurn
             }
 
+            await loadChanges()
+            guard activeRequest == request else { return }
             endLiveTurn()
             pendingReview = output.reviewRequest.map { (updatedTurn.id, $0) }
 
@@ -607,6 +711,7 @@ final class AnalystSession {
                 edited.rows = []
                 edited.truncated = false
                 edited.evidence = []
+                edited.memoryRevision = nil
                 edited.ledgerRevision = answeredRevision
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -746,6 +851,9 @@ final class AnalystSession {
 
 struct AnalystChatView: View {
     @Bindable var session: AnalystSession
+    /// Called after a card changes the ledger, so the other screens show it.
+    var ledgerChanged: () async -> Void = {}
+    @State private var deletingThread: (thread: ConversationThread, memories: [ApprovedMemory])?
     @FocusState private var typing: Bool
     @State private var renamingThread: ConversationThread?
     @State private var renameDraft = ""
@@ -807,6 +915,14 @@ struct AnalystChatView: View {
             }
             .padding(20)
             .frame(width: 340)
+        }
+        .confirmationDialog(
+            "Delete this conversation?", isPresented: Binding(get: { deletingThread != nil }, set: { if !$0 { deletingThread = nil } }), presenting: deletingThread
+        ) { item in
+            Button("Delete chat and memories", role: .destructive) { Task { await session.deleteThread(item.thread.id, forgetting: item.memories) } }
+            Button("Delete chat, keep memories", role: .destructive) { Task { await session.deleteThread(item.thread.id) } }
+        } message: { item in
+            Text("These saved memories came from it: \(item.memories.map { "“\($0.summary)”" }.joined(separator: ", "))")
         }
         .task {
             typing = true
@@ -916,8 +1032,11 @@ struct AnalystChatView: View {
                     turn: turn,
                     isStale: session.isTurnStale(turn),
                     canRetry: !session.working && session.modelNotice == nil,
-                    retry: { session.beginRetryTurn(turn.id) }
-                ) { reviewRequest(turn) }
+                    retry: { session.beginRetryTurn(turn.id) },
+                    memoryChanged: session.usesChangedMemory(turn)
+                ) {
+                    if turn.status == .proposal { changeCard(turn) } else { reviewRequest(turn) }
+                }
             }
         }
     }
@@ -947,6 +1066,43 @@ struct AnalystChatView: View {
         } else {
             Text("This question needed a full review, and that request has ended. Choose Retry to be asked again.")
                 .textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder
+    private func changeCard(_ turn: ConversationTurn) -> some View {
+        if let id = turn.proposalID, let proposal = session.proposals[id] {
+            ChangeProposalView(
+                proposal: proposal, replacedRule: session.replacedRule(for: proposal), error: session.changeErrors[id], busy: session.deciding,
+                apply: { group, remember in decide { await session.applyChange(proposal, group: group, remember: remember) } },
+                decline: { decide { await session.declineChange(id) } },
+                update: proposal.revision < session.currentLedgerRevision ? { decide { await session.updateChange(proposal) } } : nil,
+                undo: { decide { await session.undoChange(id) } }
+            )
+        } else if let id = turn.memoryID, let memory = session.memories.first(where: { $0.id == id }) {
+            MemorySuggestionView(
+                memory: memory, error: session.changeErrors[id],
+                conflicts: session.memoryConflicts.contains(id) ? memory.conflicts(in: session.memories) : [], busy: session.deciding,
+                save: { draft, choice in decide { await session.saveMemory(draft, conflict: choice) } },
+                decline: { decide { await session.declineMemory(id) } }
+            )
+        } else {
+            Text(turn.memoryID == nil ? "This preview is no longer available. Choose Retry to make a new one." : "This wasn’t saved, or it was deleted.")
+                .foregroundStyle(ShepherdPalette.secondary)
+        }
+    }
+
+    private func decide(_ action: @escaping () async -> Void) {
+        Task {
+            await action()
+            await ledgerChanged()
+        }
+    }
+
+    private func requestDelete(_ thread: ConversationThread) {
+        Task {
+            let linked = await session.memoriesFrom(thread: thread.id)
+            if linked.isEmpty { await session.deleteThread(thread.id) } else { deletingThread = (thread, linked) }
         }
     }
 
@@ -1064,10 +1220,10 @@ struct AnalystChatView: View {
                     .help("Model settings and diagnostics")
                     .popover(isPresented: $showSettings, arrowEdge: .top) { AnalystSettingsView(session: session) }
                 Spacer()
-                Label("Read-only", systemImage: "lock")
+                Label("You approve changes", systemImage: "lock")
                     .font(.caption)
                     .foregroundStyle(ShepherdPalette.secondary)
-                    .help("Shepherd can read your ledger to answer, but can’t change it")
+                    .help("Shepherd can read your ledger and suggest changes. Nothing changes until you choose Apply.")
                 if session.working {
                     Button("Stop", systemImage: "stop.fill") { session.stop() }
                         .buttonStyle(ComposerButtonStyle())
@@ -1183,7 +1339,7 @@ struct AnalystChatView: View {
                     renamingThread = thread
                 }
                 Button("Delete", role: .destructive) {
-                    Task { await session.deleteThread(thread.id) }
+                    requestDelete(thread)
                 }
             } label: {
                 Image(systemName: "ellipsis")

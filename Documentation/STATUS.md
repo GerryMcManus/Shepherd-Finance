@@ -2,7 +2,7 @@
 
 [Roadmap](ROADMAP.md) · [Spec](SPEC.md) · [Prompts](PROMPTS.md)
 
-**Next chat** — [09 · Approved memory and change proposals](PROMPTS.md#phase-09). Phases 01–08 are verified. Before starting, do the short chat check in the last entry.
+**Next chat** — [10](PROMPTS.md#phase-10). Phases 01–09 are verified. Before starting, do the short manual check in the last entry.
 
 ## Phase tracker
 
@@ -18,7 +18,7 @@ Update the row after each chat. Use Planned, In progress, Blocked, Verified or D
 | [06](PROMPTS.md#phase-06) | Shared financial calculations | Verified | Pure Swift `Sources/Finance/` services, `DatabaseManager.fetchFinancialSnapshot()`, SPEC §2 fixtures + edge cases, full offline suite (114 passed, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [07](PROMPTS.md#phase-07) | Dashboard and date ranges | Verified | `DashboardReport`, upgraded `DashboardView`/`DashboardSheets`, `AppState.financialSnapshot`, row-level drill-downs, date/account filters, full offline suite (118 passed, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [08](PROMPTS.md#phase-08) | Verified financial tools and review consent | Verified | Seven typed tools on the dashboard’s services, answer checks, one-time review approval, encrypted migration v10, full offline suite (164 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
-| [09](PROMPTS.md#phase-09) | Approved memory and change proposals | Planned | — |
+| [09](PROMPTS.md#phase-09) | Approved memory and change proposals | Verified | Typed previews with Apply, stale checks and undo, encrypted memory manager, migration v11, full offline suite (204 tests, 3 opt-in skips), and unsigned Debug Mac build passed. |
 | [10](PROMPTS.md#phase-10) | Multi-step investigations | Planned | — |
 | [11](PROMPTS.md#phase-11) | Interactive charts and reports | Planned | — |
 | [12](PROMPTS.md#phase-12) | Goals and scenario planning | Planned | — |
@@ -182,6 +182,29 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - At the user's request, Ask Shepherd now reads like a modern chat. The composer stays at the bottom, questions appear as soon as they are sent, and answers show as plain text beside the Shepherd head. Model, mode and runtime settings moved into a menu and a popover.
 - While the model works, the thread shows app-written steps and Shepherd’s calculated result. The model’s comment still appears only after `AnswerVerifier` accepts it, so there is no word-by-word streaming.
 - `AnswerChart` draws bars from calculated figures for spending, comparisons, balances, runway and holdings. It draws nothing for mixed currencies, negative values, or questions about income or savings.
+- The calculation, data and SQL open from one **Calculated by Shepherd** control beside Copy and Retry. Warnings about partial or old values stay visible, combined into one notice.
 - Return sends and Shift-Return adds a line. Stop puts the question back unless a new draft was started. Suggested questions are sent on click.
 - Fixed: a request refused before it started blocked later questions, and returning to the screen during a new chat’s first answer cancelled it.
 - New tests are in `Tests/VerifiedToolsPhase08Tests.swift`. The full suite ran in three parallel groups with 2 opt-in skips and no failures, and the unsigned Debug Mac build passed. Welcome, answer, review, in-progress and failed views were rendered with fictional data, including dark and narrow. Not checked: the running app with a live model, and VoiceOver.
+
+### 2026-12-21 · Phase 08 follow-up · Review detection
+
+- The user asked about affording a second home and got a clarifying question instead of the review choice. The rules needed “buy”, “purchase” or “afford” before the home, and read only the latest message.
+- `ReviewPolicy` now recognizes other ways of weighing a home purchase, and “overall finances”. Record lookups such as “How much did I spend on my second home last month?” are still answered directly.
+- A follow-up such as “Would it affect my savings?” keeps the home or retirement topic from earlier questions in the same chat until the topic changes. It asks for its own approval. Earlier questions never grant one.
+- `Tests/ReviewDetectionTests.swift` covers wording, everyday questions, follow-ups and approval. The full suite ran 183 tests with 2 opt-in skips and no failures, and the unsigned Debug Mac build passed.
+- Not checked: the running app. Detection still uses wording rules, so unusual phrasing can be missed. A review lists recorded facts and does not model a purchase.
+
+### 2026-12-21 · Phase 09 · Verified on branch phase-8 (uncommitted, on top of b54e0e3)
+
+- **Changes** — `ChangeProposal` can describe only a category or a transfer flag. `ChangePlanner` builds the exact rows, old and new values, count and effect on totals from one snapshot. `DatabaseManager.applyProposal` checks that the preview is the one shown, the ledger revision and every row, then writes all rows or none. A second Apply, an older version and an unsaved preview are refused.
+- **Chat** — clear requests are read by fixed rules without the model. Looser wording can reach the model, which may only describe a change. The merchant must exist and the new category must be in the user's own message. Dates or names Shepherd can't read stop the request and never widen it.
+- **Undo and history** — undo restores category, review and transfer flags, and the category's earlier meaning. It refuses if a row changed later or belongs to a match approved in Reconcile. **Set category…** uses the same path, so it is recorded too. History is in Security.
+- **Memory** — facts and merchant categories can be suggested, approved, edited, expired, removed or deleted. Only approved facts reach prompts, as data. Answers that used a memory are marked when it changes and are left out of later context. Merchant memories only suggest a preview on Transactions.
+- **Source deletion** — deleting a chat removes its undecided previews and suggestions, and offers to delete approved memories that came from it. Applied changes stay in history without the link.
+- **Schema** — migration `v11_memory_proposals` adds `change_proposals`, `memories`, `memory_state` and three `analyst_turns` columns. Existing chats are kept. The model's SQL can't read the new tables. Back up before downgrading.
+- **Decisions** — a preview covers at most 500 rows. The preview compares any ledger change, so an unrelated edit also asks for **Update preview**. Clearing the ledger clears memories and history. Applying a change from chat never approves anything else.
+- **Tests** — `Tests/ProposalsPhase09Tests.swift` covers approval, rejection, double application, stale previews, rollback, undo, relaunch, the v10 to v11 upgrade, conflicts, expiry, source deletion, and merchant, chat and model text trying to write. The full suite ran 204 tests in four parallel groups with 3 opt-in skips and no failures. The unsigned Debug Mac build, `git diff --check` and the worktree secret scan passed. Cards, the memory manager and history were rendered with fictional data, including dark and narrow.
+- **Live 9B check with fictional data** — of two loosely worded requests, one became a correct preview and one got a clarifying question. Nothing was written. The second wording is now read without the model.
+- **Gaps** — clicking through the signed app, keyboard use and VoiceOver are not checked. The suggestions sheet and memory editor were not rendered. Conflicts between facts are found by shared wording, so differently phrased ones can be missed. Rent, goals and other typed facts are plain text and don't change calculations.
+- **Manual check** — ask “Categorize [a merchant] as Groceries”, reply “yes” and confirm nothing changed, then choose **Apply** and **Undo**. Say “Remember that I'm paid on the 15th”, save it, and find it in Security → Memory. Next eligible prompt is [10](PROMPTS.md#phase-10).

@@ -50,22 +50,31 @@ struct ToolEvidenceView: View {
     let evidence: [ToolEvidence]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(evidence.indices, id: \.self) { index in
-                let item = evidence[index]
-                VStack(alignment: .leading, spacing: 8) {
-                    if let warning = Self.warning(item) {
-                        Label(evidence.count > 1 ? "\(item.tool.title): \(warning)" : warning, systemImage: "exclamationmark.triangle")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    DisclosureGroup(evidence.count > 1 ? "Calculation: \(item.tool.title.lowercased())" : "How this was calculated") {
-                        ToolEvidenceDetails(item: item).padding(.top, 8)
+        if evidence.count == 1, let item = evidence.first {
+            ToolEvidenceDetails(item: item)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(evidence.indices, id: \.self) { index in
+                    DisclosureGroup(evidence[index].tool.title) {
+                        ToolEvidenceDetails(item: evidence[index]).padding(.top, 8)
                     }
                 }
             }
         }
+    }
+
+    /// One notice for the whole answer. A shared warning names every result it covers once.
+    static func warning(_ evidence: [ToolEvidence]) -> String? {
+        guard evidence.count > 1 else { return evidence.first.flatMap { warning($0) } }
+        var messages: [String] = []
+        var tools: [String: [String]] = [:]
+        for item in evidence {
+            guard let message = warning(item) else { continue }
+            if tools[message] == nil { messages.append(message) }
+            tools[message, default: []].append(item.tool.title)
+        }
+        guard !messages.isEmpty else { return nil }
+        return messages.map { "\(tools[$0, default: []].formatted(.list(type: .and))): \($0)" }.joined(separator: "\n")
     }
 
     static func warning(_ item: ToolEvidence) -> String? {

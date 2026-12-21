@@ -82,7 +82,7 @@ struct AnswerChartView: View {
                 .accessibilityElement(children: .combine)
             }
             if chart.hidden > 0 {
-                Text("\(chart.hidden) more in the calculation below.")
+                Text("\(chart.hidden) more under Calculated by Shepherd.")
                     .font(.caption)
                     .foregroundStyle(ShepherdPalette.secondary)
             }

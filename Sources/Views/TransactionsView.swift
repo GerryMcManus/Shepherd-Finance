@@ -7,6 +7,7 @@ struct TransactionsView: View {
     @State private var syncSetup = false
     @State private var showingPending = false
     @State private var showingReconciliation = false
+    @State private var showingSuggestions = false
     @State private var importing: ImportRequest?
     @State private var selected = Set<UUID>()
     @State private var categorizing: CategoryEdit?
@@ -43,6 +44,15 @@ struct TransactionsView: View {
                     importButton
                 }
             } else {
+                let suggested = state.suggestedChanges.reduce(0) { $0 + $1.rows.count }
+                if suggested > 0 {
+                    HStack {
+                        Text("Your memories cover \(suggested) uncategorized transaction\(suggested == 1 ? "" : "s").")
+                        Spacer()
+                        Button("Review…") { showingSuggestions = true }
+                    }
+                    .shepherdPanel(padding: 12)
+                }
                 let results = filtered
                 HStack {
                     searchField
@@ -67,6 +77,7 @@ struct TransactionsView: View {
         }
         .padding(26)
         .sheet(item: $categorizing) { CategoryEditorView(edit: $0) }
+        .sheet(isPresented: $showingSuggestions) { MemorySuggestionsSheet() }
         .sheet(isPresented: $syncSetup) { TransactionSyncView() }
         .sheet(isPresented: $showingPending) { PendingView() }
         .sheet(isPresented: $showingReconciliation) { ReconciliationView() }

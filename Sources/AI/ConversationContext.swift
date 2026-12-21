@@ -7,6 +7,8 @@ enum TurnStatus: String, Codable, Sendable {
     case cancelled
     /// Waiting for the user to allow or refuse a full review. Nothing has been answered.
     case reviewRequired
+    /// A change or memory waiting for, or settled by, the user's own decision.
+    case proposal
 }
 
 struct ConversationPeriod: Codable, Equatable, Sendable {
@@ -80,6 +82,10 @@ struct ConversationTurn: Identifiable, Equatable, Codable, Sendable {
     var createdAt: Date
     var updatedAt: Date
     var evidence: [ToolEvidence] = []
+    var proposalID: UUID?
+    var memoryID: UUID?
+    /// Set when approved memories helped word this answer.
+    var memoryRevision: Int64?
 
     func isStale(currentRevision: Int64) -> Bool {
         status == .completed && !(sql.isEmpty && evidence.isEmpty) && ledgerRevision < currentRevision
@@ -122,6 +128,10 @@ struct ConversationPromptContext: Equatable, Sendable {
     var scopeSummary: String
     var clarificationPrompt: String?
     var trimmedTurnCount: Int
+    /// Every earlier question in the thread, oldest first, including ones that never got an answer.
+    var earlierQuestions: [String] = []
+    /// What the chat was about before this message. “Those” in a change request means this.
+    var priorScope = ConversationScope()
 }
 
 enum ConversationScopeResolver {
@@ -506,7 +516,8 @@ enum ConversationContextBuilder {
         turns: [ConversationTurn],
         priorScope: ConversationScope?,
         historyBudgetCharacters: Int,
-        now: Date = Date()
+        now: Date = Date(),
+        memoryRevision: Int64? = nil
     ) -> ConversationPromptContext {
         let usableTurns = turns.filter { $0.status == .completed || $0.status == .clarification }
         let resolution = ConversationScopeResolver.resolve(
@@ -523,7 +534,9 @@ enum ConversationContextBuilder {
                 historyBlock: "",
                 scopeSummary: scopeSummary,
                 clarificationPrompt: clarification,
-                trimmedTurnCount: 0
+                trimmedTurnCount: 0,
+                earlierQuestions: turns.map(\.question),
+                priorScope: priorScope ?? ConversationScope()
             )
         }
 
@@ -533,7 +546,9 @@ enum ConversationContextBuilder {
                 historyBlock: "",
                 scopeSummary: "",
                 clarificationPrompt: nil,
-                trimmedTurnCount: 0
+                trimmedTurnCount: 0,
+                earlierQuestions: turns.map(\.question),
+                priorScope: priorScope ?? ConversationScope()
             )
         }
 
@@ -542,7 +557,9 @@ enum ConversationContextBuilder {
         let budget = max(120, historyBudgetCharacters)
 
         for turn in usableTurns.reversed() {
-            let answerSnippet = turn.answer
+            // An answer shaped by a memory that has since changed must not bring it back.
+            let outdated = turn.memoryRevision.map { $0 != memoryRevision } ?? false
+            let answerSnippet = (outdated ? "[Left out. It used a memory that has changed.]" : turn.answer)
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let clippedAnswer = answerSnippet.count > 360
@@ -580,7 +597,9 @@ enum ConversationContextBuilder {
             historyBlock: sections.joined(separator: "\n\n"),
             scopeSummary: scopeSummary,
             clarificationPrompt: nil,
-            trimmedTurnCount: trimmedCount
+            trimmedTurnCount: trimmedCount,
+            earlierQuestions: turns.map(\.question),
+                priorScope: priorScope ?? ConversationScope()
         )
     }
 }

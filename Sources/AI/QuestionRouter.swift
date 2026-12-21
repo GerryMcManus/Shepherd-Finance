@@ -180,7 +180,7 @@ struct QuestionRouter {
             .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    private static func leftovers(_ text: String, allowing: Set<String>) -> [String] {
+    static func leftovers(_ text: String, allowing: Set<String>) -> [String] {
         text.split(separator: " ").map(String.init).filter { word in
             if filler.contains(word) || allowing.contains(word) { return false }
             if let year = Int(word), (2000...2099).contains(year) { return false }
@@ -194,7 +194,7 @@ struct QuestionRouter {
         return word
     }
 
-    private static func stems(_ text: String) -> [String] { normalize(text).split(separator: " ").map { stem(String($0)) } }
+    static func stems(_ text: String) -> [String] { normalize(text).split(separator: " ").map { stem(String($0)) } }
 
     /// Finds `name` as whole words and removes it from the question.
     private static func take(_ name: String, from text: inout String) -> Bool {
@@ -222,16 +222,16 @@ struct QuestionRouter {
         return names.values.sorted()
     }
 
-    private func ledgerCategory(_ name: String) -> String? {
+    func ledgerCategory(_ name: String) -> String? {
         spendingCategories.first { Self.stems($0) == Self.stems(name) }
     }
 
-    private func extractCategory(_ text: inout String) -> String? {
+    func extractCategory(_ text: inout String) -> String? {
         for name in spendingCategories.sorted(by: { $0.count > $1.count }) where Self.take(name, from: &text) { return name }
         return nil
     }
 
-    private func extractAccounts(_ text: inout String) -> Set<UUID>? {
+    func extractAccounts(_ text: inout String) -> Set<UUID>? {
         var found: Set<UUID> = []
         for account in snapshot.accounts.sorted(by: { $0.name.count > $1.name.count }) where Self.take(account.name, from: &text) {
             // Two accounts can share a name. Include both instead of picking one.
@@ -250,7 +250,7 @@ struct QuestionRouter {
         return found.isEmpty ? nil : found
     }
 
-    private func merchantText(matching phrase: String) -> String? {
+    func merchantText(matching phrase: String) -> String? {
         for merchant in snapshot.transactions.map(\.merchant) {
             guard (" " + Self.normalize(merchant) + " ").contains(" \(phrase) ") else { continue }
             // Return the ledger's own spelling when punctuation differs, such as “Trader Joe's”.
@@ -274,6 +274,13 @@ struct QuestionRouter {
         Optional: "category", "merchant" and "account" text, and "period": this_month, last_month, last_30_days, this_year,
         last_12_months, all_time, YYYY, YYYY-MM or YYYY-MM-DD..YYYY-MM-DD.
         No tool calculates averages, counts or weekday patterns: write SQL for those, and otherwise only when no tool can answer. If the question needs the user's whole financial picture, return {"review":"short reason"}.
+        """
+
+    /// Added only when the message asks for a change. The app builds the preview and the user applies it.
+    static let changeGuide = """
+        If the user asks to change how transactions are filed, return {"propose":"category","category":"Groceries","merchant":"Safeway"}.
+        Use "propose":"transfer" or "not_transfer" for transfers. Say which rows with "merchant" or "from_category", and optionally "account" and "period".
+        This only prepares a preview. You cannot change anything yourself.
         """
 
     /// Validates a tool the model chose. Dates and filters the question states always win.
@@ -325,7 +332,7 @@ struct QuestionRouter {
         return request
     }
 
-    private func parsePeriod(_ text: String) throws -> LedgerDatePreset {
+    func parsePeriod(_ text: String) throws -> LedgerDatePreset {
         switch text.lowercased() {
         case "this_month": return .currentMonthToDate
         case "last_month": return .previousMonth

@@ -16,16 +16,9 @@ struct CategoryEditorView: View {
     @State private var includeSameMerchant = false
     @State private var saving = false
 
-    private static let common = [
-        "Income", "Refund", "Rent", "Mortgage", "Groceries", "Utilities", "Insurance", "Healthcare",
-        "Transport", "Gas", "Phone", "Internet", "Childcare", "Taxes", "Dining", "Shopping",
-        "Entertainment", "Subscriptions", "Travel", "Gifts", "Fees", "Transfer",
-        "Credit Card Payment", "Loan Principal", "Investments"
-    ]
-
     private var options: [String] {
         var seen = Set<String>()
-        return (Self.common + state.categories.map(\.name) + state.transactions.compactMap(\.category))
+        return (ChangePlanner.commonCategories + state.categories.map(\.name) + state.transactions.compactMap(\.category))
             .filter { !$0.isEmpty && seen.insert(TransactionClassifier.normalizedKey($0)).inserted }
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
