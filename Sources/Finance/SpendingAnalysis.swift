@@ -105,3 +105,33 @@ enum SpendingAnalysis {
         return (later, CashFlowCalculator.baselineScope(trimmed, timeZoneIdentifier: later.timeZoneIdentifier))
     }
 }
+
+/// Deposits that lower spending because their category is for spending, when that looks like a mistake.
+enum MisfiledDeposits {
+    static let warningCode = "deposits_counted_as_refunds"
+    private static let pay = #"\b(payroll|salary|wages|pay ?check|direct dep(osit)?|dir dep)\b"#
+
+    /// Flags pay, or every refund when a period has more refunds than purchases.
+    static func warning(in rows: [ClassifiedTransaction]) -> CalculationWarning? {
+        let refunds = rows.filter { $0.flowKind == .refund && $0.transaction.amount > 0 }
+        let net = rows.filter { $0.flowKind == .expense || $0.flowKind == .refund }.reduce(Decimal.zero) { $0 - $1.transaction.amount }
+        let suspects = net < 0 ? refunds : refunds.filter {
+            let text = $0.transaction.merchant.lowercased()
+            return text.range(of: pay, options: .regularExpression) != nil && !text.contains("refund")
+        }
+        func total(_ rows: [ClassifiedTransaction]) -> Decimal { rows.reduce(0) { $0 + $1.transaction.amount } }
+        let largest = Dictionary(grouping: suspects) { "\($0.transaction.merchant.lowercased())|\($0.canonicalCategory ?? "")" }
+            .values.max { (total($0), $1[0].transaction.merchant) < (total($1), $0[0].transaction.merchant) }
+        guard let largest, let first = largest.first else { return nil }
+        let amount = total(largest).formatted(.currency(code: first.currency.description).locale(Locale(identifier: "en_US")))
+        let category = first.canonicalCategory.map { " under “\($0)”" } ?? ""
+        return CalculationWarning(
+            code: warningCode, severity: .warning,
+            message: "\(amount) from \(first.transaction.merchant) is filed\(category), so it counts as a refund and lowers your spending. If it’s pay or other income, set its category to Income."
+        )
+    }
+}
+
+extension CashFlowResult {
+    var misfiledDeposits: CalculationWarning? { coverage.warnings.first { $0.code == MisfiledDeposits.warningCode } }
+}

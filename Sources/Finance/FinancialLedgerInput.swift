@@ -19,6 +19,25 @@ enum CategoryGroup: String, CaseIterable, Sendable {
         case .investment: "Investment trade"
         }
     }
+
+    /// What a category most likely counts as. A known name keeps its meaning. Otherwise money
+    /// coming in is income, because filing it as spending would make it a refund.
+    static func suggested(for name: String, moneyIn: Bool, roles: [String: (label: String, role: CategoryRole)]) -> CategoryGroup {
+        let key = TransactionClassifier.normalizedKey(name)
+        let builtIn = FinancialCalculationPolicy.defaultCategoryRoles[key]
+        // For deposits, a custom category filed as spending may be an earlier mistake. Built-in
+        // names such as Rent keep their meaning.
+        let role = moneyIn ? builtIn ?? roles[key]?.role : roles[key]?.role ?? builtIn
+        switch role {
+        case .income: return .income
+        case .expense where moneyIn && builtIn == nil: return .income
+        case .expense(let essential): return essential ? .essential : .discretionary
+        case .transfer: return .transfer
+        case .financing: return .financing
+        case .assetTrade: return .investment
+        case .refund, nil: return moneyIn ? .income : .discretionary
+        }
+    }
 }
 
 struct LedgerCategoryRecord: Equatable, Codable, Sendable {

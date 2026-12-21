@@ -342,7 +342,8 @@ struct DashboardView: View {
     private func exceptionsSection(report: DashboardReport) -> some View {
         let unresolvedCount = report.overview.cashFlow.singleCurrencyResult?.unresolvedTransferCandidateCount ?? 0
         let warnings = report.balanceExceptions.filter { $0.severity != .info }
-        if !warnings.isEmpty || unresolvedCount > 0 {
+        let misfiled = report.overview.cashFlow.misfiledDeposits
+        if !warnings.isEmpty || unresolvedCount > 0 || misfiled != nil {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Label("Attention & balance exceptions", systemImage: "exclamationmark.triangle")
@@ -355,6 +356,12 @@ struct DashboardView: View {
                         .buttonStyle(.bordered)
                     Button("Coverage") { showingCoverageDetails = true }
                         .buttonStyle(.bordered)
+                }
+                if let misfiled {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("• \(misfiled.message)").font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Button("Fix category…") { drillDownTarget = .refunds }.controlSize(.small)
+                    }
                 }
                 ForEach(Array(warnings.prefix(4).enumerated()), id: \.offset) { _, warning in
                     Text("• \(warning.message)")

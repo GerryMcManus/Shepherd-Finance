@@ -356,6 +356,7 @@ enum CashFlowCalculator {
                     message: "Scope includes \(sole.unclassified.inflowCount) unclassified inflow(s) (\(sole.unclassified.inflows)) and \(sole.unclassified.outflowCount) unclassified outflow(s) (\(sole.unclassified.outflows))."
                 ))
             }
+            if let warning = MisfiledDeposits.warning(in: classified) { warnings.append(warning) }
             if sole.netExpenses < 0 {
                 warnings.append(CalculationWarning(
                     code: "refund_exceeds_gross_expenses",

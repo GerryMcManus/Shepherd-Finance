@@ -169,3 +169,10 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - `DatabaseManager.recordBalance` saves the dated observation and keeps `accounts.balance` in step with the newest entry up to today. Reconcile uses it too, so custom chat queries see the same balance. Investment accounts keep the value from their positions file. No migration.
 - `CreditUnionBalanceView` is now `AccountBalanceView`. `Tests/AccountBalanceTests.swift` covers signs, overpayment, older and future entries, import and rollback on a bad amount. Full `swift test --build-system native` ran 169 tests in two parallel groups with 2 opt-in skips and no failures. The unsigned Debug Mac build and secret scan passed. Both screens were rendered with fictional data.
 - Not checked: clicking through the running app. Credit limits, statement balances, minimum payments, due dates and interest rates are not tracked and have no phase yet. Next eligible prompt is still [09](PROMPTS.md#phase-09).
+
+### 2026-12-21 · Phase 08 follow-up · Pay filed as spending
+
+- The user saw “You spent -$5,700.00” for November. Two payroll deposits from the sample checking file had a category that counts as spending, so they became refunds. New categories defaulted to **Other spending** even for deposits.
+- The category window now suggests **Income** for deposits, warns when a deposit will count as a refund, and offers similar rows filed the same way, not only unreviewed ones.
+- `MisfiledDeposits` in `SpendingAnalysis.swift` flags deposits that read like pay, or the largest refund when refunds exceed purchases. Ask Shepherd and the dashboard show the same message, and the dashboard links to the rows. Totals still follow the category the user chose.
+- `Tests/MisfiledIncomeTests.swift` covers this. The full suite ran 173 tests in two parallel groups with 2 opt-in skips and no failures. The unsigned Debug Mac build passed. The category window was rendered with fictional data. Not checked: the running app.

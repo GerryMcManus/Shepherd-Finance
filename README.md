@@ -30,7 +30,7 @@ Pure Swift financial calculation services (`Sources/Finance/`) provide determini
 
 ### Categories
 
-Income, expenses, savings rate and runway count categorized transactions only. Bank and posted activity imports keep the category column when the CSV has one. For everything else, select rows in Transactions or in a dashboard drill-down and choose **Set category…**. You can include unreviewed rows from the same merchant, and choose how a new category counts. Setting a category marks the rows reviewed. Replacing a row during a later import keeps a category you reviewed.
+Income, expenses, savings rate and runway count categorized transactions only. Bank and posted activity imports keep the category column when the CSV has one. For everything else, select rows in Transactions or in a dashboard drill-down and choose **Set category…**. You can include similar rows from the same merchant, and choose how a new category counts. Money coming in under a spending category counts as a refund. If pay is filed that way, or refunds exceed purchases, the dashboard and Ask Shepherd point it out so you can change it to **Income**. Setting a category marks the rows reviewed. Replacing a row during a later import keeps a category you reviewed.
 
 An imported transfer or card payment label is not treated as confirmation, so those rows stay unclassified until you set the category or approve the match in Reconcile. An inflow with an unrecognized category also stays unclassified. Rows imported before categories were read need to be classified in the app, because importing the same file again skips them as duplicates.
 

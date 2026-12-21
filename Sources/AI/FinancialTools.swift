@@ -276,6 +276,8 @@ struct FinancialToolRunner {
             let code = single.currency.description
             parts.append("In \(scope.label) you had \(ToolFormat.money(single.income, code)) of income and spent \(ToolFormat.money(single.netExpenses, code)).")
             figures += flowFigures(single)
+            if single.netExpenses < 0 { parts[parts.count - 1] = "In \(scope.label) you had \(ToolFormat.money(single.income, code)) of income, and refunds were \(ToolFormat.money(-single.netExpenses, code)) more than purchases." }
+            if let warning = flow.misfiledDeposits { parts.append(warning.message) }
         } else {
             parts.append("Nothing is posted in \(scope.label).")
         }
@@ -387,6 +389,7 @@ struct FinancialToolRunner {
             } else {
                 headline = "You spent \(ToolFormat.money(breakdown.net, code)) on \(name) in \(scope.label)"
                 headline += breakdown.refunds == 0 ? "." : ", after \(ToolFormat.money(breakdown.refunds, code)) in refunds."
+                if breakdown.net < 0 { headline = refundsExceedPurchases(by: breakdown.net, code: code, subject: name, period: scope.label) }
                 if narrowed == nil, let top = breakdown.merchants.first {
                     headline = "\(top.merchant) was your largest merchant in \(scope.label), at \(ToolFormat.money(top.netSpending, code))."
                 }
@@ -412,6 +415,7 @@ struct FinancialToolRunner {
                 case .spending:
                     headline = "You spent \(ToolFormat.money(flow.netExpenses, code)) in \(scope.label)"
                     headline += flow.identifiedRefunds == 0 ? "." : ", after \(ToolFormat.money(flow.identifiedRefunds, code)) in refunds."
+                    if flow.netExpenses < 0 { headline = refundsExceedPurchases(by: flow.netExpenses, code: code, subject: nil, period: scope.label) }
                     if let top = flow.categoryTotals.first, top.netExpenses > 0 {
                         headline += " The largest category was \(top.category), at \(ToolFormat.money(top.netExpenses, code))."
                     }
@@ -429,6 +433,11 @@ struct FinancialToolRunner {
                         "Your savings rate was \(FinancialRounding.percentageDisplay($0))% in \(scope.label)."
                     } ?? flow.savingsRate.unavailableReason?.explanation ?? "A savings rate isn’t available."
                 }
+                // Pay filed as spending distorts every one of these measures, so say so in the answer itself.
+                if let warning = breakdown.flow.misfiledDeposits {
+                    headline += " " + warning.message
+                    if completeness == .complete { completeness = .partial }
+                }
                 figures += flow.categoryTotals.prefix(12).map {
                     ToolFigure(label: $0.category, value: $0.netExpenses, unit: unit, basis: .posted, subjects: [$0.category], isDetail: true)
                 }
@@ -442,6 +451,10 @@ struct FinancialToolRunner {
                 .filter { $0.flowKind == .income && $0.transaction.amount >= 0 }
             : breakdown.rows
         return ToolResult(evidence: output, rows: rows(support), totalRows: support.count)
+    }
+
+    private func refundsExceedPurchases(by net: Decimal, code: String, subject: String?, period: String) -> String {
+        "Refunds\(subject.map { " for \($0)" } ?? "") were \(ToolFormat.money(-net, code)) more than purchases in \(period)."
     }
 
     private func merchantFigures(_ merchants: [MerchantTotal], unit: ToolFigure.Unit) -> [ToolFigure] {
@@ -495,6 +508,11 @@ struct FinancialToolRunner {
         if delta.difference == 0 { headline += "the same amount." }
         else { headline += "\(delta.difference > 0 ? "up" : "down") \(ToolFormat.money(abs(delta.difference), code))\(percent(delta))." }
         if emptyPeriods.count == 2 { headline = "Nothing is posted in either period." }
+        if subject(request) == nil {
+            for (item, scope) in [(current, scopes.current), (baseline, scopes.baseline)] {
+                if let warning = item.flow.misfiledDeposits { headline += " In \(scope.label), \(warning.message)" }
+            }
+        }
 
         let subjects = [request.category, request.merchant].compactMap { $0 }
             + (measuresIncome ? ["income", "earned"] : ["spending", "spent", "spend"])
