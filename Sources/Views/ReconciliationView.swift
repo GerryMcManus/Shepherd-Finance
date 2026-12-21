@@ -104,11 +104,8 @@ struct ReconciliationView: View {
             }
 
             if report.candidates.isEmpty {
-                ContentUnavailableView(
-                    "No transfer or card-payment candidates",
-                    systemImage: "checkmark.circle",
-                    description: Text("Import statements from two owned accounts to review matching legs.")
-                )
+                LedgerPlaceholder(artwork: ShepherdArtwork.caughtUp, title: "No transfer or card-payment candidates",
+                                  detail: "Import statements from two owned accounts to review matching legs.") { EmptyView() }
             } else {
                 List {
                     if !obvious.isEmpty {

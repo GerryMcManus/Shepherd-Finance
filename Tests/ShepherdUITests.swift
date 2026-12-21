@@ -6,7 +6,7 @@ import XCTest
 final class ShepherdUITests: XCTestCase {
     @MainActor
     func testBundledArtworkDecodes() throws {
-        for name in ["Shepherd", "Overlook", "Analyst", "Statements", "Outlook"] {
+        for name in ["Shepherd", "Overlook", "Analyst", "Statements", "Outlook", "CaughtUp"] {
             let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "png"), name)
             let image = try XCTUnwrap(NSImage(contentsOf: url), name)
             XCTAssertTrue(image.isValid, name)

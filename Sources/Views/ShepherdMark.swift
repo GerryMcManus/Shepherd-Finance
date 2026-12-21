@@ -7,6 +7,7 @@ enum ShepherdArtwork {
     static let analyst = image("Analyst")
     static let statements = image("Statements")
     static let outlook = image("Outlook")
+    static let caughtUp = image("CaughtUp")
 
     private static func image(_ name: String) -> Image {
         #if SWIFT_PACKAGE

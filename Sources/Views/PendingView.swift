@@ -21,7 +21,8 @@ struct PendingView: View {
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let error { Text(error).foregroundStyle(.red) }
             if state.pending.isEmpty {
-                ContentUnavailableView("No pending transactions", systemImage: "checkmark.circle")
+                LedgerPlaceholder(artwork: ShepherdArtwork.caughtUp, title: "No pending transactions",
+                                  detail: "New pending purchases will appear here.") { EmptyView() }
             } else {
                 List(state.pending) { review in row(review).padding(.vertical, 6) }
             }
