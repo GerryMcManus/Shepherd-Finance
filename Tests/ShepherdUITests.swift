@@ -96,7 +96,7 @@ final class ShepherdUITests: XCTestCase {
     }
 
     @MainActor
-    func testBatchFolderReviewSheetLayoutsCleanly() {
+    func testImportViewLayoutsCleanly() {
         let state = AppState()
         let checking = Account(name: "Checking", institution: "Bank", kind: .checking, balance: 1000)
         state.accounts = [checking]
@@ -112,7 +112,6 @@ final class ShepherdUITests: XCTestCase {
             signInterpretation: "Negative = outflow"
         )
         let plan = BatchFolderImportPlan(
-            folderURL: URL(fileURLWithPath: "/tmp/Statements"),
             items: [
                 BatchFolderItem(
                     id: UUID(),
@@ -150,7 +149,7 @@ final class ShepherdUITests: XCTestCase {
             existingAccounts: [checking],
             existingTransactions: []
         )
-        let host = NSHostingView(rootView: BatchFolderReviewSheet(plan: plan).environmentObject(state))
+        let host = NSHostingView(rootView: ImportView(request: ImportRequest(urls: []), plan: plan).environmentObject(state))
         host.frame = NSRect(x: 0, y: 0, width: 760, height: 640)
         host.layoutSubtreeIfNeeded()
         XCTAssertTrue(host.fittingSize.width > 0)

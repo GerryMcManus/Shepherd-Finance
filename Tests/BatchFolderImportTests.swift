@@ -204,7 +204,6 @@ final class BatchFolderImportTests: XCTestCase {
         )
 
         let failingPlan = BatchFolderImportPlan(
-            folderURL: folder,
             items: [
                 BatchFolderItem(
                     id: UUID(),

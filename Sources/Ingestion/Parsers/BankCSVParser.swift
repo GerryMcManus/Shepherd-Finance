@@ -3,7 +3,7 @@ import CryptoKit
 
 protocol TransactionParser { func parse(_ file: URL, accountID: UUID) throws -> [Transaction] }
 
-struct BankCSVParser: TransactionParser {
+struct BankCSVParser: TransactionParser, Equatable, Sendable {
     var date = "", description = "", amount = "", debit = "", credit = "", direction = ""
     var dayFirst = false, decimalComma = false, reverseSign = false
     var skip = 0

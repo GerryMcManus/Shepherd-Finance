@@ -62,6 +62,21 @@ struct BatchFolderItem: Identifiable, Equatable, Sendable {
     var positionsSnapshot: BrokeragePositionsSnapshot?
     var investmentHistory: InvestmentHistoryImport?
     var errorMessage: String?
+    /// Column and sign choices the user made for this file. Nil means automatic detection.
+    var bankSettings: BankCSVParser?
+
+    /// Every transaction row read from the file, whether or not it is new.
+    var parsedRows: [Transaction] {
+        guard let staged = stagedTransactions else { return [] }
+        return staged.newTransactions + staged.duplicateTransactions + staged.conflicts.map(\.incoming)
+    }
+
+    /// Some card exports list charges as positive amounts, which would import as money in.
+    var chargesLookReversed: Bool {
+        guard format == .bank, selectedAccount?.kind == .creditCard, bankSettings?.reverseSign != true else { return false }
+        let rows = parsedRows
+        return rows.filter { $0.amount > 0 }.count > rows.filter { $0.amount < 0 }.count
+    }
 
     var canCommit: Bool {
         guard included, selectedAccount != nil, errorMessage == nil else { return false }
@@ -94,16 +109,17 @@ struct BatchFolderItem: Identifiable, Equatable, Sendable {
             && lhs.positionsSnapshot?.positions.count == rhs.positionsSnapshot?.positions.count
             && lhs.investmentHistory?.trades == rhs.investmentHistory?.trades
             && lhs.errorMessage == rhs.errorMessage
+            && lhs.bankSettings == rhs.bankSettings
     }
 }
 
 struct BatchFolderImportPlan: Identifiable, Equatable, Sendable {
     var id = UUID()
-    var folderURL: URL
     var items: [BatchFolderItem]
     var existingAccounts: [Account]
     var existingTransactions: [Transaction]
     var existingBrokerageLinks: [UUID: String] = [:]
+    var importHistory: [ImportBatchRecord] = []
 
     var availableAccounts: [Account] {
         var seen = Set(existingAccounts.map(\.id))
@@ -123,6 +139,43 @@ struct BatchFolderImportPlan: Identifiable, Equatable, Sendable {
         items.filter(\.canCommit).count
     }
 
+    /// Rows in the files being imported that match transactions already in the ledger or in another file.
+    var conflictCount: Int {
+        items.filter(\.included).reduce(0) { $0 + ($1.stagedTransactions?.conflictCount ?? 0) }
+    }
+
+    /// The choice shared by every matching row, or nil when they differ.
+    var sharedResolution: ImportConflictResolution? {
+        let choices = Set(items.filter(\.included).flatMap { $0.stagedTransactions?.conflicts.map(\.resolution) ?? [] })
+        return choices.count == 1 ? choices.first : nil
+    }
+
+    mutating func resolveAllConflicts(_ resolution: ImportConflictResolution) {
+        for index in items.indices where items[index].included {
+            for conflict in items[index].stagedTransactions?.conflicts.indices ?? 0..<0 {
+                items[index].stagedTransactions?.conflicts[conflict].resolution = resolution
+            }
+        }
+        self = BatchFolderScanner.restagePlan(self)
+    }
+
+    /// Renames a proposed account everywhere it is used. Accounts already in the ledger never change here.
+    mutating func updateNewAccount(id: UUID, name: String, kind: AccountKind) {
+        guard !existingAccounts.contains(where: { $0.id == id }) else { return }
+        for index in items.indices {
+            if items[index].selectedAccount?.id == id {
+                items[index].selectedAccount?.name = name
+                items[index].selectedAccount?.kind = kind
+            }
+            if case .newAccount(var account, let reason) = items[index].accountMatch, account.id == id {
+                account.name = name
+                account.kind = kind
+                items[index].accountMatch = .newAccount(account, reason: reason)
+            }
+        }
+        self = BatchFolderScanner.restagePlan(self)
+    }
+
     var needsAttentionCount: Int {
         items.filter { $0.format != .unsupported && $0.selectedAccount == nil }.count
     }
@@ -133,13 +186,78 @@ struct BatchFolderImportPlan: Identifiable, Equatable, Sendable {
 }
 
 enum BatchFolderScanner {
+    static let fileExtensions = ["csv", "tsv", "txt"]
+
+    /// Adds files, or every CSV and TSV file directly inside a folder, to an import in progress.
+    /// Choices already made are kept. Files still missing an account are matched again, because
+    /// a new file can supply it.
+    static func add(_ urls: [URL], to plan: BatchFolderImportPlan) throws -> BatchFolderImportPlan {
+        var files: [URL] = []
+        for url in urls {
+            let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+            files += isFolder ? try csvFiles(in: url) : [url]
+        }
+        var updated = plan
+        let retry = plan.items.filter { $0.selectedAccount == nil && $0.format != .unsupported && $0.bankSettings == nil }
+        updated.items.removeAll { item in retry.contains { $0.id == item.id } }
+        var seen = Set(updated.items.map(\.url.standardizedFileURL))
+        let pending = (retry.map(\.url) + files).filter { seen.insert($0.standardizedFileURL).inserted }
+
+        var links = plan.existingBrokerageLinks
+        for item in updated.items where item.included && item.format == .brokeragePositions {
+            if let account = item.selectedAccount, let number = item.brokerageNumber { links[account.id] = number }
+        }
+        updated.items += scan(
+            files: pending,
+            existingAccounts: updated.availableAccounts,
+            existingTransactions: plan.existingTransactions,
+            brokerageLinks: links,
+            importHistory: plan.importHistory
+        ).items
+        return restagePlan(updated)
+    }
+
+    /// Reads one file again with the format and columns the user chose.
+    static func applySettings(
+        _ settings: BankCSVParser,
+        format: BatchCSVFormat,
+        toItem id: UUID,
+        in plan: BatchFolderImportPlan
+    ) throws -> BatchFolderImportPlan {
+        guard let index = plan.items.firstIndex(where: { $0.id == id }) else { return plan }
+        var updated = plan
+        var item = plan.items[index]
+        let custom = format == .bank && settings != BankCSVParser() ? settings : nil
+        guard try !parseTransactions(url: item.url, format: format, accountID: UUID(), bank: custom).isEmpty else {
+            throw CSVError.invalid("The file contains no transactions.")
+        }
+        item.format = format
+        item.bankSettings = custom
+        item.errorMessage = nil
+        item.investmentHistory = nil
+        if item.selectedAccount == nil {
+            item.accountMatch = matchTransactionAccount(
+                url: item.url, format: format, accounts: plan.availableAccounts, history: plan.importHistory
+            )
+            item.selectedAccount = item.accountMatch.account
+        }
+        item.included = item.selectedAccount != nil
+        updated.items[index] = item
+        return restagePlan(updated)
+    }
+
     static func scan(
         folderURL: URL,
         existingAccounts: [Account],
         existingTransactions: [Transaction],
         brokerageLinks: [UUID: String]
     ) throws -> BatchFolderImportPlan {
-        let urls = try FileManager.default.contentsOfDirectory(
+        scan(files: try csvFiles(in: folderURL), existingAccounts: existingAccounts,
+             existingTransactions: existingTransactions, brokerageLinks: brokerageLinks)
+    }
+
+    private static func csvFiles(in folderURL: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
             at: folderURL,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
@@ -151,7 +269,15 @@ enum BatchFolderScanner {
         }.sorted {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
         }
+    }
 
+    static func scan(
+        files urls: [URL],
+        existingAccounts: [Account],
+        existingTransactions: [Transaction],
+        brokerageLinks: [UUID: String],
+        importHistory: [ImportBatchRecord] = []
+    ) -> BatchFolderImportPlan {
         // First pass: detect formats and collect any brokerage positions numbers so
         // trade-history files in the same folder can link to a new brokerage account.
         struct ParsedEntry {
@@ -168,6 +294,11 @@ enum BatchFolderScanner {
         var plannedLinks = brokerageLinks
 
         for url in urls {
+            guard fileExtensions.contains(url.pathExtension.lowercased()) else {
+                entries.append(ParsedEntry(url: url, fingerprint: "", format: .unsupported, positions: [], activity: nil,
+                                           error: "Only CSV, TSV and TXT files can be imported."))
+                continue
+            }
             let fingerprint = (try? ImportStagingEngine.fileFingerprint(for: url)) ?? ""
             if let snapshots = try? BrokeragePositionsParser.parse(url), !snapshots.isEmpty {
                 entries.append(ParsedEntry(url: url, fingerprint: fingerprint, format: .brokeragePositions, positions: snapshots, activity: nil, error: nil))
@@ -305,7 +436,8 @@ enum BatchFolderScanner {
                 let match = matchTransactionAccount(
                     url: entry.url,
                     format: entry.format,
-                    accounts: plannedAccounts
+                    accounts: plannedAccounts,
+                    history: importHistory
                 )
                 if case .newAccount(let created, _) = match {
                     plannedAccounts.append(created)
@@ -375,11 +507,11 @@ enum BatchFolderScanner {
         }
 
         return BatchFolderImportPlan(
-            folderURL: folderURL,
             items: items,
             existingAccounts: existingAccounts,
             existingTransactions: existingTransactions,
-            existingBrokerageLinks: brokerageLinks
+            existingBrokerageLinks: brokerageLinks,
+            importHistory: importHistory
         )
     }
 
@@ -423,7 +555,7 @@ enum BatchFolderScanner {
                     uniquingKeysWith: { _, latest in latest }
                 )
                 do {
-                    let parsed = try parseTransactions(url: item.url, format: item.format, accountID: account.id)
+                    let parsed = try parseTransactions(url: item.url, format: item.format, accountID: account.id, bank: item.bankSettings)
                     var staged = ImportStagingEngine.stage(
                         account: account,
                         isNewAccount: item.isNewAccount,
@@ -432,7 +564,9 @@ enum BatchFolderScanner {
                         sourceType: item.format.rawValue,
                         sourceName: item.fileName,
                         fileFingerprint: item.fileFingerprint,
-                        signInterpretation: "Standard signed ledger: negative = outflow, positive = inflow."
+                        signInterpretation: item.bankSettings?.reverseSign == true
+                            ? "Reversed CSV sign: positive charges stored as outflows (-)."
+                            : "Standard signed ledger: negative = outflow, positive = inflow."
                     )
                     for idx in staged.conflicts.indices {
                         if let saved = previousResolutions[conflictKey(staged.conflicts[idx])] {
@@ -497,13 +631,16 @@ enum BatchFolderScanner {
     }
 
     private static func conflictKey(_ conflict: StagedImportConflict) -> String {
-        "\(conflict.existing.id.uuidString)|\(conflict.incoming.postedAt.timeIntervalSince1970)|\(conflict.incoming.amount)|\(conflict.incoming.merchant)"
+        // Rows from another file in this import get a new ID on every pass, so prefer the source ID.
+        let existing = conflict.existing.sourceID ?? conflict.existing.id.uuidString
+        if let incoming = conflict.incoming.sourceID { return "\(existing)|\(incoming)" }
+        return "\(existing)|\(conflict.incoming.postedAt.timeIntervalSince1970)|\(conflict.incoming.amount)|\(conflict.incoming.merchant)"
     }
 
-    private static func parseTransactions(url: URL, format: BatchCSVFormat, accountID: UUID) throws -> [Transaction] {
+    private static func parseTransactions(url: URL, format: BatchCSVFormat, accountID: UUID, bank: BankCSVParser? = nil) throws -> [Transaction] {
         switch format {
         case .bank:
-            return try BankCSVParser().parse(url, accountID: accountID)
+            return try (bank ?? BankCSVParser()).parse(url, accountID: accountID)
         case .postedActivity:
             return try CreditUnionParser().parse(url, accountID: accountID)
         case .brokerageTransactions:
@@ -565,7 +702,8 @@ enum BatchFolderScanner {
     private static func matchTransactionAccount(
         url: URL,
         format: BatchCSVFormat,
-        accounts: [Account]
+        accounts: [Account],
+        history: [ImportBatchRecord]
     ) -> BatchAccountMatch {
         let stem = url.deletingPathExtension().lastPathComponent
         let stemWords = normalizedWords(stem)
@@ -583,7 +721,15 @@ enum BatchFolderScanner {
             return .ambiguous(candidates: nameMatches, reason: "Filename matches multiple existing accounts.")
         }
 
-        // 2. Infer account kind from filename keywords.
+        // 2. The account an earlier download with the same naming pattern went to.
+        if let pattern = namePattern(url.lastPathComponent) {
+            let previous = Set(history.filter { $0.rolledBackAt == nil && namePattern($0.sourceName) == pattern }.map(\.accountID))
+            if previous.count == 1, let account = accounts.first(where: { previous.contains($0.id) }) {
+                return .existing(account, reason: "Earlier files named like this went to “\(account.name)”")
+            }
+        }
+
+        // 3. Infer account kind from filename keywords.
         let inferred = inferAccountKind(from: stemWords, format: format)
         if let inferred {
             let sameKind = accounts.filter { $0.kind == inferred.kind }
@@ -603,6 +749,21 @@ enum BatchFolderScanner {
         }
 
         return .unresolved(reason: "Could not tell which account owns “\(url.lastPathComponent)”. Choose an account to include it.")
+    }
+
+    /// A file name without dates and generic words, or nil when nothing distinctive is left.
+    /// Other digits stay, because banks often put the last four of an account number there.
+    private static func namePattern(_ fileName: String) -> String? {
+        let generic: Set<String> = [
+            "export", "exported", "transaction", "transactions", "statement", "statements", "activity",
+            "history", "download", "report", "account", "accounts", "data", "file", "copy", "posted", "from", "to",
+            "jan", "january", "feb", "february", "mar", "march", "apr", "april", "may", "jun", "june", "jul", "july",
+            "aug", "august", "sep", "sept", "september", "oct", "october", "nov", "november", "dec", "december"
+        ]
+        let words = normalizedWords((fileName as NSString).deletingPathExtension)
+            .map { $0.replacingOccurrences(of: #"\d{6,}|20\d\d|(?<!\d)\d{1,2}(?!\d)"#, with: "", options: .regularExpression) }
+            .filter { !$0.isEmpty && !generic.contains($0) }
+        return words.isEmpty ? nil : words.joined(separator: " ")
     }
 
     private static func inferAccountKind(from words: [String], format: BatchCSVFormat) -> (kind: AccountKind, label: String, defaultName: String)? {

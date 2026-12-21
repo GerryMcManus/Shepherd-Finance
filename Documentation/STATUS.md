@@ -130,3 +130,12 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - **Coverage** — the header says "No known gaps" instead of "Complete", because the ledger does not record which statement days were imported. Recording that remains open.
 - `Tests/PhaseReviewFixesTests.swift` covers these cases, including a CSV import through to dashboard totals. Full `swift test --build-system native` passed 132 of 134 with 2 opt-in skips. The unsigned Debug Mac build passed.
 - Not checked: the signed app with a sample statement, and live Qwen answers. Next eligible prompt is [08](PROMPTS.md#phase-08).
+
+### 2026-12-21 · Phase 05 follow-up · One import screen
+
+- At the user's request, `ImportView` replaces the single-file sheet, Inbox picker, staged review sheet and folder review sheet. It uses the existing `BatchFolderScanner` and the atomic `commitBatchFolderImport`. No migration, and parser fingerprints are unchanged. **Portfolio → Import positions or trades** is unchanged.
+- `BatchFolderScanner.add` accepts files and folders, keeps earlier choices, and matches files still waiting for an account again. `applySettings` reads one file with hand-set columns, format or sign.
+- Account suggestions now also use the naming pattern of earlier imports that were not undone. Generic names such as `export.csv` are not treated as evidence.
+- Fixed: choices about overlaps between two files in one import were reset on every change, because the key used a row ID that was regenerated each time.
+- `Tests/ImportPlanTests.swift` covers these cases. Full `swift test --build-system native` ran 139 tests with 2 opt-in skips and no failures. The unsigned Debug Mac build passed. The six local sample files imported into a temporary database without manual choices, and importing them again added no transactions.
+- Not checked: dragging files and the file chooser in the running app. Reusable column mappings remain in phase 16, and remembered merchant categories in phase 09. Next eligible prompt is still [08](PROMPTS.md#phase-08).

@@ -11,7 +11,7 @@
 | View | What you can do |
 | --- | --- |
 | Dashboard | Filter by date preset, custom range, or account to inspect recorded and historical net worth, monthly income vs. expenses, category drill-downs, savings rate, emergency runway, transfers, pending items, and balance exceptions. Set a checking or savings balance manually. |
-| Transactions | Import bank and brokerage CSV files. Search by merchant or category. Select rows and choose **Set category…** to classify them. |
+| Transactions | Import bank and brokerage CSV files or a whole folder from one screen. Search by merchant or category. Select rows and choose **Set category…** to classify them. |
 | Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. |
 | Analyst | Choose an installed local model, get a plain-English answer and expand the underlying data or read-only SQL. |
 | Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. |
@@ -101,13 +101,14 @@ Conversations and per-turn evidence (**View data** and **View SQL**) are saved i
 
 ## Import a statement
 
-- **Transactions → Import CSV** lets you choose a CSV format, account, and file. Choose **Bank** for transaction dates and debit/credit columns, **Posted activity** for posting dates and amounts, or **Brokerage** for activity with run dates. Before writing, Shepherd stages the import to show parsed, new, duplicate, conflicting, and skipped counts, the date range, sign interpretation, and net posted movement, and lets you resolve overlapping or conflicting rows. Commits are atomic and can be rolled back later from **Reconcile → Import History**. Use a consistent account name for repeat imports. Only use posted transactions. Transaction imports leave balances unchanged.
-- **Transactions → Scan folder…** scans all non-hidden `.csv` and `.tsv` files in a selected folder, automatically detects supported formats (**Bank**, **Posted activity**, **Brokerage**, **Brokerage positions**, and **Investment trades**), matches files to existing or newly proposed accounts (keeping ambiguous, unresolved, or unsupported files excluded until reviewed), stages intra-batch overlaps and conflicts sequentially, and commits all checked files atomically in one transaction.
+- **Transactions → Import…** is the one place to import. Drop in CSV, TSV or TXT files or a folder, or choose them. You can also drop files on the Transactions page. Shepherd detects each file's format (**Bank**, **Posted activity**, **Brokerage**, **Brokerage positions** or **Investment trades**) and suggests its account from the file name, a linked brokerage number, or where earlier files with the same naming pattern went. Folders are read one level deep, and hidden files are ignored.
+- **Check your import** lists every file with its account, date range and new, replaced and skipped counts. Change an account, rename a new one, or uncheck a file. When rows look like transactions you already have, one menu decides for all of them, and **Details** lets you decide row by row. **Details** also shows the first new rows, money in and out, and how signs were read. If a card file lists purchases as positive amounts, **Reverse amounts** corrects it. Files without an account and files Shepherd cannot read are left out.
+- **Import** saves every checked file together, or nothing if one fails. Undo transaction imports from **Reconcile → Import History**. Only use posted transactions. Transaction imports leave balances unchanged, while a positions file replaces that account's holdings and balance.
 - **Transactions → Reconcile** reviews detected cross-account transfer and credit card payment candidates (including cross-month, competing, fee-adjusted, split, and one-sided items), lets you approve, reject, or undo transfer flags atomically while preserving prior flags, and lets you record dated balance observations (with explicit signed vs. positive-debt conventions) to compare opening balance plus posted movements against closing balance. Discrepancies stay visible without automatic balancing entries, pending transactions are excluded, and brokerage valuation changes are separated from cash flows.
-- **Show Inbox in Finder** opens `~/Library/Application Support/LocalFinanceApp/Inbox/`. The app watches this folder after unlock. Wait for each file to finish copying, then select it and confirm the import. Original files stay in place and remain readable outside the encrypted database.
+- **Inbox** is an optional folder at `~/Library/Application Support/LocalFinanceApp/Inbox/`. The app watches it after unlock, and the import screen offers to add the files it finds. Wait for each file to finish copying first. Original files stay in place and remain readable outside the encrypted database.
 - **Portfolio → Import positions or trades** expects a complete USD Positions export. Select and verify each account separately. Import replaces its previous holdings and sets its balance to the sum of exported values, including cash positions. An incomplete export or omitted liabilities can make this differ from the brokerage balance.
 
-Under **Bank → Custom bank columns and formats**, enter an unfamiliar header name or a one-based column number such as `#3`. UTF-8 files may use commas, tabs, semicolons or pipes. For files without headers, turn on **No header** and map every required field by number. Skip any introductory rows. Use one account per file. Supply a date, a description and either a signed amount or separate outflow and inflow columns. For unsigned amounts, map a debit/credit indicator or reverse the sign for positive charges. Month-first dates and decimal points are the defaults. Check the settings before switching files.
+If a file cannot be read, open **Set columns by hand** (or **Details** for other files), change the settings and choose **Read file again**. Enter an unfamiliar header name or a one-based column number such as `#3`. UTF-8 files may use commas, tabs, semicolons or pipes. For files without headers, turn on **No header** and map every required field by number. Skip any introductory rows. Use one account per file. Supply a date, a description and either a signed amount or separate **Money out** and **Money in** columns. For unsigned amounts, map a debit/credit indicator or reverse the sign for positive charges. Month-first dates and decimal points are the defaults. Settings apply to that file only.
 
 For example, a fictional semicolon-separated export with day-first dates and decimal commas could contain
 
@@ -117,7 +118,7 @@ Date;Payee;Money Out;Money In
 24/04/2024;Example Refund;;2,00
 ```
 
-If you already have named institutions, select the original **Local institution** when importing transactions or positions for an existing account. These labels come from your encrypted database. The CSV format determines how the app reads the file.
+If you already have named institutions, pick the existing account when importing transactions. When importing from **Portfolio**, select the original **Local institution**. These labels come from your encrypted database.
 
 ## Measure returns from trade dates
 

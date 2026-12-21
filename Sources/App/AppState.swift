@@ -13,9 +13,7 @@ final class AppState: ObservableObject {
     @Published var transferCandidates: [TransferCandidate] = []
     @Published var importBatches: [ImportBatchRecord] = []
     @Published var categories: [LedgerCategoryRecord] = []
-    @Published var stagedImport: StagedTransactionImport?
-    @Published var batchFolderImport: BatchFolderImportPlan?
-    private var activeBatchFolderScope: URL?
+    private var importScopes: [URL] = []
     @Published var marketStatus: String?
     @Published private(set) var refreshingMarket = false
     @Published var errorMessage: String?
@@ -114,141 +112,45 @@ final class AppState: ObservableObject {
             throw CSVError.invalid("Choose the existing institution for this account or use a different account name.")
         }
     }
-    func importCSV(url: URL, institution: String, format: String, accountName: String, kind: AccountKind, bank: BankCSVParser = BankCSVParser()) async {
-        do {
-            let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { throw CSVError.invalid("Enter an account name.") }
-            let matches = accounts.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.institution == institution }
-            guard matches.count <= 1 else { throw CSVError.invalid("More than one account has this name. Choose a unique name.") }
-            try checkLegacyName(name, matched: !matches.isEmpty)
-            let account = matches.first ?? Account(name: name, institution: institution, kind: kind, balance: 0)
-            let parser: any TransactionParser
-            switch format { case "Bank": parser = bank; case "Credit union": parser = CreditUnionParser(); case "Brokerage": parser = BrokerageCSVParser(); default: throw CSVError.invalid("Choose a CSV format.") }
-            let parsed = try parser.parse(url, accountID: account.id)
-            guard !parsed.isEmpty else { throw CSVError.invalid("The export contains no transactions.") }
-            let outstanding = Set(pending.map(\.id))
-            let added = try await database.importTransactions(account: account, transactions: parsed)
-            await refresh()
-            let matched = outstanding.subtracting(pending.map(\.id)).count
-            let summary = matched > 0 ? " Matched \(matched) pending." : ""
-            notice = "Imported \(added) of \(parsed.count) transactions.\(summary) Previously imported rows were skipped. The original file remains unchanged."
-        } catch { errorMessage = error.localizedDescription }
-    }
-
-    func stageCSV(url: URL, institution: String, format: String, accountName: String, kind: AccountKind, bank: BankCSVParser = BankCSVParser()) async {
-        do {
-            let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { throw CSVError.invalid("Enter an account name.") }
-            let matches = accounts.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.institution == institution }
-            guard matches.count <= 1 else { throw CSVError.invalid("More than one account has this name. Choose a unique name.") }
-            try checkLegacyName(name, matched: !matches.isEmpty)
-            let isNew = matches.isEmpty
-            let account = matches.first ?? Account(name: name, institution: institution, kind: kind, balance: 0)
-            let parser: any TransactionParser
-            switch format {
-            case "Bank": parser = bank
-            case "Credit union": parser = CreditUnionParser()
-            case "Brokerage": parser = BrokerageCSVParser()
-            default: throw CSVError.invalid("Choose a CSV format.")
-            }
-            let parsed = try parser.parse(url, accountID: account.id)
-            guard !parsed.isEmpty else { throw CSVError.invalid("The export contains no transactions.") }
-            let fingerprint = (try? ImportStagingEngine.fileFingerprint(for: url)) ?? ""
-            let signDescription: String
-            if format == "Bank" && bank.reverseSign {
-                signDescription = "Reversed CSV sign: positive charges stored as outflows (-)."
-            } else {
-                signDescription = "Standard signed ledger: negative = outflow, positive = inflow."
-            }
-            stagedImport = try await database.stageTransactionImport(
-                account: account,
-                isNewAccount: isNew,
-                parsed: parsed,
-                sourceType: format,
-                sourceName: url.lastPathComponent,
-                fileFingerprint: fingerprint,
-                signInterpretation: signDescription
+    /// Reads files or folders into an import plan. Nothing is saved until `commitImport`.
+    func planImport(adding urls: [URL], to plan: BatchFolderImportPlan?) async throws -> BatchFolderImportPlan {
+        guard isUnlocked else { throw DatabaseError.locked }
+        importScopes += urls.filter { $0.startAccessingSecurityScopedResource() }
+        let base = if let plan { plan } else {
+            BatchFolderImportPlan(
+                items: [], existingAccounts: accounts, existingTransactions: transactions,
+                existingBrokerageLinks: try await database.fetchBrokerageLinks(), importHistory: importBatches
             )
-        } catch { errorMessage = error.localizedDescription }
+        }
+        return try await Task.detached(priority: .userInitiated) { try BatchFolderScanner.add(urls, to: base) }.value
     }
 
-    func commitStagedImport(_ staged: StagedTransactionImport) async {
-        do {
-            let outstanding = Set(pending.map(\.id))
-            let batch = try await database.commitStagedImport(staged)
-            stagedImport = nil
-            await refresh()
-            let matched = outstanding.subtracting(pending.map(\.id)).count
-            let summary = matched > 0 ? " Matched \(matched) pending." : ""
-            notice = "Imported \(batch.newCount) new, replaced \(staged.replacedCount), skipped \(batch.skippedCount) (\(batch.duplicateCount) duplicates) from \(batch.sourceName).\(summary) Account balance remains unchanged."
-        } catch { errorMessage = error.localizedDescription }
+    /// Releases access to the chosen files once the import screen closes.
+    func endImport() {
+        importScopes.forEach { $0.stopAccessingSecurityScopedResource() }
+        importScopes = []
     }
 
-    func scanFolderForImport(_ folderURL: URL) async {
-        guard isUnlocked else {
-            errorMessage = "Unlock Shepherd before scanning a folder."
-            return
-        }
-        clearBatchFolderImport()
-        if folderURL.startAccessingSecurityScopedResource() {
-            activeBatchFolderScope = folderURL
-        }
-        do {
-            let links = try await database.fetchBrokerageLinks()
-            let plan = try BatchFolderScanner.scan(
-                folderURL: folderURL,
-                existingAccounts: accounts,
-                existingTransactions: transactions,
-                brokerageLinks: links
-            )
-            if plan.items.isEmpty {
-                clearBatchFolderImport()
-                notice = "No CSV or TSV files found in “\(folderURL.lastPathComponent)”."
-                return
-            }
-            batchFolderImport = plan
-        } catch {
-            clearBatchFolderImport()
-            errorMessage = error.localizedDescription
-        }
-    }
+    func commitImport(_ plan: BatchFolderImportPlan) async throws {
+        let outstanding = Set(pending.map(\.id)), known = Set(transactions.map(\.id))
+        let result = try await database.commitBatchFolderImport(plan)
+        await refresh()
+        if result.positionsImported > 0 || result.investmentTradesAdded > 0 { await loadPortfolio() }
 
-    func clearBatchFolderImport() {
-        batchFolderImport = nil
-        if let scope = activeBatchFolderScope {
-            scope.stopAccessingSecurityScopedResource()
-            activeBatchFolderScope = nil
+        var parts = ["\(result.newTransactions) new transactions"]
+        if result.replacedTransactions > 0 { parts.append("\(result.replacedTransactions) replaced") }
+        if result.skippedTransactions > 0 { parts.append("\(result.skippedTransactions) already imported and skipped") }
+        if result.positionsImported > 0 { parts.append("\(result.positionsImported) positions") }
+        if result.investmentTradesAdded > 0 { parts.append("\(result.investmentTradesAdded) investment trades") }
+        let matched = outstanding.subtracting(pending.map(\.id)).count
+        if matched > 0 { parts.append("\(matched) pending matched") }
+        var message = "Imported \(result.committedFiles) file(s): \(parts.joined(separator: ", "))."
+        let uncategorized = transactions.filter { !known.contains($0.id) && $0.category == nil }.count
+        if uncategorized > 0 { message += " \(uncategorized) need a category." }
+        if !result.batchIDs.isEmpty {
+            message += " Bank and card balances did not change. To undo transactions, open Reconcile → Import History."
         }
-    }
-
-    func commitBatchFolderImport(_ plan: BatchFolderImportPlan) async {
-        do {
-            let outstanding = Set(pending.map(\.id))
-            let result = try await database.commitBatchFolderImport(plan)
-            clearBatchFolderImport()
-            await refresh()
-            if result.positionsImported > 0 || result.investmentTradesAdded > 0 {
-                await loadPortfolio()
-            }
-            let matched = outstanding.subtracting(pending.map(\.id)).count
-            var parts: [String] = []
-            if result.newTransactions > 0 || result.replacedTransactions > 0 {
-                parts.append("\(result.newTransactions) new, \(result.replacedTransactions) replaced, \(result.skippedTransactions) skipped transactions")
-            }
-            if result.positionsImported > 0 {
-                parts.append("\(result.positionsImported) positions")
-            }
-            if result.investmentTradesAdded > 0 {
-                parts.append("\(result.investmentTradesAdded) investment trades")
-            }
-            if matched > 0 {
-                parts.append("matched \(matched) pending")
-            }
-            let summary = parts.isEmpty ? "No changes applied" : parts.joined(separator: "; ")
-            notice = "Imported \(result.committedFiles) file(s) from \(plan.folderURL.lastPathComponent): \(summary). Cash account balances remain unchanged."
-        } catch { errorMessage = error.localizedDescription }
+        notice = message
     }
 
     func rollbackImportBatch(_ batchID: UUID) async {
@@ -311,8 +213,6 @@ final class AppState: ObservableObject {
             transferCandidates = []
             importBatches = []
             categories = []
-            stagedImport = nil
-            clearBatchFolderImport()
             marketStatus = nil
             notice = "All accounts, transactions, holdings, reconciliation records, and saved conversations have been cleared."
         } catch {
