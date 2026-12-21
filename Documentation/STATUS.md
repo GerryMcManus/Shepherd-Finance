@@ -139,3 +139,11 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - Fixed: choices about overlaps between two files in one import were reset on every change, because the key used a row ID that was regenerated each time.
 - `Tests/ImportPlanTests.swift` covers these cases. Full `swift test --build-system native` ran 139 tests with 2 opt-in skips and no failures. The unsigned Debug Mac build passed. The six local sample files imported into a temporary database without manual choices, and importing them again added no transactions.
 - Not checked: dragging files and the file chooser in the running app. Reusable column mappings remain in phase 16, and remembered merchant categories in phase 09. Next eligible prompt is still [08](PROMPTS.md#phase-08).
+
+### 2026-12-21 · Phase 05 follow-up · Approve obvious transfers together
+
+- At the user's request, Reconcile groups candidates into obvious matches, ones that need a look, and settled ones. **Approve all** approves the listed obvious matches in one atomic write. `TransferCandidateDetector.obviousMatches` defines the rule. The database applies it again before writing and rejects the whole request if any listed pair no longer qualifies.
+- Detection itself matches on amount and date only, so the rule also requires both descriptions to read like a transfer or payment. Nothing is approved without a click, and each approval keeps its own undo.
+- Fixed: candidate descriptions showed the previous day in time zones west of UTC.
+- `Tests/ObviousTransferTests.swift` covers the rule, changed lists, all-or-none approval and undo. The local samples go from 27 decisions to 4. Full `swift test --build-system native` ran 142 tests with 2 opt-in skips and no failures. The unsigned Debug Mac build passed.
+- Not checked: clicking through Reconcile in the running app. Phase 09 can reuse this rule for proposed transfer flags. Next eligible prompt is still [08](PROMPTS.md#phase-08).

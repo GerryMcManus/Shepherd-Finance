@@ -194,6 +194,14 @@ final class AppState: ObservableObject {
         } catch { errorMessage = error.localizedDescription; return false }
     }
 
+    func approveObviousTransfers(ids: Set<UUID>) async throws {
+        do { try await database.approveObviousTransfers(ids: ids) } catch {
+            await refresh()
+            throw error
+        }
+        await refresh()
+    }
+
     func resolveTransferCandidate(id: UUID, decision: TransferCandidateStatus) async {
         do {
             try await database.resolveTransferCandidate(id: id, decision: decision)

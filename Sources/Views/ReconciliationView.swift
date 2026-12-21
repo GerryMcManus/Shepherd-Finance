@@ -12,6 +12,7 @@ struct ReconciliationView: View {
     @State private var provenance = "Manual statement observation"
     @State private var rollbackCandidate: ImportBatchRecord?
     @State private var busy = false
+    @State private var problem: String?
 
     private enum ReconciliationTab: String, CaseIterable {
         case transfers = "Transfers & Cards"
@@ -71,22 +72,35 @@ struct ReconciliationView: View {
             candidates: state.transferCandidates,
             transactions: state.transactions
         )
+        let obvious = TransferCandidateDetector.obviousMatches(
+            in: state.transferCandidates, accounts: state.accounts, transactions: state.transactions
+        )
+        let obviousIDs = Set(obvious.map(\.id))
+        let unclear = report.candidates.filter { $0.isOpen && !obviousIDs.contains($0.id) }
+        let settled = report.candidates.filter { !$0.isOpen }
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Review paired transfers and card payments across owned accounts. Approved pairs preserve their legs on each account balance and mark both legs as transfers. No flags change until you approve.")
+            Text("Money moved between your own accounts isn’t income or spending. Approving a match marks both sides as a transfer. Balances don’t change.")
                 .font(.callout)
                 .foregroundStyle(ShepherdPalette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if report.pendingReviewCount > 0 {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                    Text("\(report.pendingReviewCount) item(s) to review · Unresolved impact: Out \(report.unresolvedOutflowImpact.currency), In \(report.unresolvedInflowImpact.currency)")
-                        .font(.callout)
+            if !obvious.isEmpty {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(obvious.count == 1 ? "1 obvious match" : "\(obvious.count) obvious matches").font(.headline)
+                        Text("Same amount, within five days, only one possible match, and both sides read like a transfer or payment. Reject any that look wrong first.")
+                            .font(.caption)
+                            .foregroundStyle(ShepherdPalette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Button(obvious.count == 1 ? "Approve it" : "Approve all \(obvious.count)") { approve(obviousIDs) }
+                        .buttonStyle(ShepherdActionStyle())
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(ShepherdPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                .shepherdPanel(padding: 12)
+            }
+            if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(ShepherdPalette.accent)
             }
 
             if report.candidates.isEmpty {
@@ -96,62 +110,102 @@ struct ReconciliationView: View {
                     description: Text("Import statements from two owned accounts to review matching legs.")
                 )
             } else {
-                List(report.candidates) { candidate in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(candidate.kind.label).font(.headline)
-                            if candidate.crossesMonth {
-                                Text("Cross-month")
-                                    .font(.caption)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(ShepherdPalette.accent.opacity(0.12), in: Capsule())
-                            }
-                            Spacer()
-                            Text(candidate.amount.currency).monospacedDigit().fontWeight(.semibold)
+                List {
+                    if !obvious.isEmpty {
+                        Section("Obvious matches (\(obvious.count))") {
+                            ForEach(obvious) { obviousRow($0) }
                         }
-                        Text(candidate.evidence)
-                            .font(.callout)
-                            .foregroundStyle(ShepherdPalette.secondary)
-                        if let uncertainty = candidate.uncertaintyReason {
-                            Label(uncertainty.label, systemImage: "info.circle")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        }
-                        HStack {
-                            switch candidate.status {
-                            case .pendingReview:
-                                Button("Approve") {
-                                    Task { await state.resolveTransferCandidate(id: candidate.id, decision: .approved) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                Button("Reject") {
-                                    Task { await state.resolveTransferCandidate(id: candidate.id, decision: .rejected) }
-                                }
-                            case .approved:
-                                Label("Approved", systemImage: "checkmark.circle.fill")
-                                    .foregroundStyle(ShepherdPalette.inflow)
-                                    .font(.caption.weight(.semibold))
-                                Spacer()
-                                Button("Undo") {
-                                    Task { await state.resolveTransferCandidate(id: candidate.id, decision: .pendingReview) }
-                                }
-                            case .rejected:
-                                Label("Rejected", systemImage: "xmark.circle")
-                                    .foregroundStyle(ShepherdPalette.secondary)
-                                    .font(.caption)
-                                Spacer()
-                                Button("Undo") {
-                                    Task { await state.resolveTransferCandidate(id: candidate.id, decision: .pendingReview) }
-                                }
-                            }
-                        }
-                        .font(.caption)
                     }
-                    .padding(.vertical, 6)
+                    if !unclear.isEmpty {
+                        Section("Need a look (\(unclear.count))") {
+                            ForEach(unclear) { transferRow($0) }
+                        }
+                    }
+                    if !settled.isEmpty {
+                        Section("Settled (\(settled.count))") {
+                            ForEach(settled) { transferRow($0) }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private func approve(_ ids: Set<UUID>) {
+        busy = true
+        problem = nil
+        Task {
+            defer { busy = false }
+            do { try await state.approveObviousTransfers(ids: ids) } catch { problem = error.localizedDescription }
+        }
+    }
+
+    private func obviousRow(_ candidate: TransferCandidate) -> some View {
+        HStack(spacing: 10) {
+            Text(candidate.evidence).font(.callout).lineLimit(2).help(candidate.evidence)
+            Spacer()
+            Text(candidate.amount.currency).monospacedDigit().fontWeight(.semibold)
+            Button("Reject") {
+                Task { await state.resolveTransferCandidate(id: candidate.id, decision: .rejected) }
+            }
+            .controlSize(.small)
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func transferRow(_ candidate: TransferCandidate) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(candidate.kind.label).font(.headline)
+                if candidate.crossesMonth {
+                    Text("Cross-month")
+                        .font(.caption)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ShepherdPalette.accent.opacity(0.12), in: Capsule())
+                }
+                Spacer()
+                Text(candidate.amount.currency).monospacedDigit().fontWeight(.semibold)
+            }
+            Text(candidate.evidence)
+                .font(.callout)
+                .foregroundStyle(ShepherdPalette.secondary)
+            if let uncertainty = candidate.uncertaintyReason {
+                Label(uncertainty.label, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                switch candidate.status {
+                case .pendingReview:
+                    Button("Approve") {
+                        Task { await state.resolveTransferCandidate(id: candidate.id, decision: .approved) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("Reject") {
+                        Task { await state.resolveTransferCandidate(id: candidate.id, decision: .rejected) }
+                    }
+                case .approved:
+                    Label("Approved", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(ShepherdPalette.inflow)
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Button("Undo") {
+                        Task { await state.resolveTransferCandidate(id: candidate.id, decision: .pendingReview) }
+                    }
+                case .rejected:
+                    Label("Rejected", systemImage: "xmark.circle")
+                        .foregroundStyle(ShepherdPalette.secondary)
+                        .font(.caption)
+                    Spacer()
+                    Button("Undo") {
+                        Task { await state.resolveTransferCandidate(id: candidate.id, decision: .pendingReview) }
+                    }
+                }
+            }
+            .font(.caption)
+        }
+        .padding(.vertical, 6)
     }
 
     private var balancesSection: some View {

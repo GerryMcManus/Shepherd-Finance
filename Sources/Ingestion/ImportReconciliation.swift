@@ -621,6 +621,35 @@ enum TransferCandidateDetector {
             .sorted { $0.createdAt > $1.createdAt }
     }
 
+    /// Open pairs clear enough to approve together. Equal amounts alone are not enough, since a
+    /// purchase and an unrelated deposit can match. Both sides must also read like a transfer or
+    /// payment, with one possible match, in the same month, and no category that says otherwise.
+    static func obviousMatches(
+        in candidates: [TransferCandidate], accounts: [Account], transactions: [Transaction]
+    ) -> [TransferCandidate] {
+        let accountMap = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+        let txMap = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
+        let roles = FinancialCalculationPolicy.defaultCategoryRoles
+
+        func readsLikeTransfer(_ tx: Transaction) -> Bool {
+            let merchant = tx.merchant.lowercased()
+            // Person-to-person apps move money to and from other people too.
+            guard !merchant.contains("zelle"), !merchant.contains("venmo"),
+                  looksLikeTransferOrPayment(tx, account: accountMap[tx.accountID]) else { return false }
+            guard !tx.needsReview, let category = tx.category else { return true }
+            return roles[TransactionClassifier.normalizedKey(category)] == .transfer
+        }
+
+        return candidates.filter { candidate in
+            guard candidate.isOpen, candidate.kind != .missingLeg, candidate.uncertaintyReason == nil,
+                  candidate.secondaryOutflowID == nil, !candidate.crossesMonth,
+                  let out = candidate.outflowID.flatMap({ txMap[$0] }), let into = candidate.inflowID.flatMap({ txMap[$0] }),
+                  out.amount + into.amount == 0, let source = accountMap[out.accountID],
+                  ![.creditCard, .loan].contains(source.kind) else { return false }
+            return readsLikeTransfer(out) && readsLikeTransfer(into)
+        }
+    }
+
     static func summarizeUnresolved(candidates: [TransferCandidate], transactions: [Transaction]) -> TransferDetectionReport {
         let txMap = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
         let pending = candidates.filter(\.isOpen)
@@ -659,7 +688,10 @@ enum TransferCandidateDetector {
     }
 
     private static func shortDate(_ date: Date) -> String {
-        date.formatted(.dateTime.year().month(.abbreviated).day().locale(Locale(identifier: "en_US_POSIX")))
+        // Ledger days are midnight UTC. Local formatting would show the day before west of Greenwich.
+        var style = Date.FormatStyle.dateTime.year().month(.abbreviated).day().locale(Locale(identifier: "en_US_POSIX"))
+        style.timeZone = .gmt
+        return date.formatted(style)
     }
 
     private static func looksLikeTransferOrPayment(_ tx: Transaction, account: Account?) -> Bool {

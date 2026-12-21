@@ -258,6 +258,10 @@ actor DatabaseManager {
             try Row.fetchAll(db, sql: "SELECT * FROM transactions ORDER BY postedAt DESC").map(Self.transaction)
         }
     }
+    private static func account(_ r: Row) -> Account {
+        Account(id: UUID(uuidString: r["id"])!, name: r["name"], institution: r["institution"], kind: AccountKind(rawValue: r["kind"])!, balance: Decimal(string: r["balance"])!, isActive: r["isActive"])
+    }
+
     private static func transaction(_ r: Row) -> Transaction {
         Transaction(id: UUID(uuidString: r["id"])!, accountID: UUID(uuidString: r["accountID"])!, postedAt: Date(timeIntervalSince1970: r["postedAt"]), merchant: r["merchant"], amount: Decimal(string: r["amount"])!, category: r["category"], memo: r["memo"], sourceID: r["sourceID"], needsReview: r["needsReview"], isTransfer: r["isTransfer"])
     }
@@ -1166,9 +1170,7 @@ extension DatabaseManager {
     }
 
     private static func syncTransferCandidatesInTransaction(_ db: Database) throws -> [TransferCandidate] {
-        let accounts = try Row.fetchAll(db, sql: "SELECT * FROM accounts").map { r in
-            Account(id: UUID(uuidString: r["id"])!, name: r["name"], institution: r["institution"], kind: AccountKind(rawValue: r["kind"])!, balance: Decimal(string: r["balance"])!, isActive: r["isActive"])
-        }
+        let accounts = try Row.fetchAll(db, sql: "SELECT * FROM accounts").map(Self.account)
         let transactions = try Row.fetchAll(db, sql: "SELECT * FROM transactions ORDER BY postedAt DESC").map(Self.transaction)
         let existing = try Self.readTransferCandidates(db)
         let detected = TransferCandidateDetector.detect(accounts: accounts, transactions: transactions, existingDecisions: existing)
@@ -1223,75 +1225,93 @@ extension DatabaseManager {
 
     func resolveTransferCandidate(id: UUID, decision: TransferCandidateStatus) async throws {
         guard let writer else { throw DatabaseError.locked }
+        try await writer.write { db in try Self.resolveTransferCandidate(db, id: id, decision: decision) }
+    }
+
+    /// Approves the pairs the user saw listed, all or none. Each must still be an obvious match now.
+    func approveObviousTransfers(ids: Set<UUID>) async throws {
+        guard let writer else { throw DatabaseError.locked }
         try await writer.write { db in
-            let existing = try Self.readTransferCandidates(db).first { $0.id == id }
-            guard var candidate = existing else {
-                throw CSVError.invalid("This transfer candidate is no longer available.")
+            let obvious = TransferCandidateDetector.obviousMatches(
+                in: try Self.syncTransferCandidatesInTransaction(db),
+                accounts: try Row.fetchAll(db, sql: "SELECT * FROM accounts").map(Self.account),
+                transactions: try Row.fetchAll(db, sql: "SELECT * FROM transactions").map(Self.transaction)
+            )
+            guard ids.isSubset(of: Set(obvious.map(\.id))) else {
+                throw CSVError.invalid("These matches have changed. Check the list and try again.")
             }
-            let now = Date()
-
-            func currentFlag(_ txID: UUID?) throws -> Bool? {
-                guard let txID else { return nil }
-                return try Bool.fetchOne(db, sql: "SELECT isTransfer FROM transactions WHERE id = ?", arguments: [txID.uuidString])
-            }
-
-            func setFlag(_ txID: UUID?, to value: Bool) throws {
-                guard let txID else { return }
-                try db.execute(sql: "UPDATE transactions SET isTransfer = ? WHERE id = ?", arguments: [value, txID.uuidString])
-            }
-
-            switch decision {
-            case .approved:
-                let legs = Set(candidate.legIDs)
-                if try Self.readTransferCandidates(db).contains(where: {
-                    $0.id != id && $0.status == .approved && !legs.isDisjoint(with: $0.legIDs)
-                }) {
-                    throw CSVError.invalid("One of these transactions already belongs to an approved transfer. Undo that approval first.")
-                }
-                if candidate.status != .approved {
-                    candidate.previousOutflowIsTransfer = try currentFlag(candidate.outflowID)
-                    candidate.previousSecondaryOutflowIsTransfer = try currentFlag(candidate.secondaryOutflowID)
-                    candidate.previousInflowIsTransfer = try currentFlag(candidate.inflowID)
-                }
-                try setFlag(candidate.outflowID, to: true)
-                try setFlag(candidate.secondaryOutflowID, to: true)
-                try setFlag(candidate.inflowID, to: true)
-                candidate.status = .approved
-                candidate.decidedAt = now
-
-            case .rejected, .pendingReview:
-                if candidate.status == .approved {
-                    if let prev = candidate.previousOutflowIsTransfer {
-                        try setFlag(candidate.outflowID, to: prev)
-                    }
-                    if let prevSec = candidate.previousSecondaryOutflowIsTransfer {
-                        try setFlag(candidate.secondaryOutflowID, to: prevSec)
-                    }
-                    if let prevIn = candidate.previousInflowIsTransfer {
-                        try setFlag(candidate.inflowID, to: prevIn)
-                    }
-                }
-                candidate.status = decision
-                candidate.decidedAt = decision == .pendingReview ? nil : now
-            }
-
-            try db.execute(sql: """
-                UPDATE transfer_candidates
-                SET status = ?,
-                    prev_outflow_is_transfer = ?,
-                    prev_secondary_outflow_is_transfer = ?,
-                    prev_inflow_is_transfer = ?,
-                    decided_at = ?
-                WHERE id = ?
-                """, arguments: [
-                    candidate.status.rawValue,
-                    candidate.previousOutflowIsTransfer.map { $0 ? 1 : 0 },
-                    candidate.previousSecondaryOutflowIsTransfer.map { $0 ? 1 : 0 },
-                    candidate.previousInflowIsTransfer.map { $0 ? 1 : 0 },
-                    candidate.decidedAt?.timeIntervalSince1970,
-                    id.uuidString
-                ])
+            for id in ids { try Self.resolveTransferCandidate(db, id: id, decision: .approved) }
         }
+    }
+
+    private static func resolveTransferCandidate(_ db: Database, id: UUID, decision: TransferCandidateStatus) throws {
+        let existing = try Self.readTransferCandidates(db).first { $0.id == id }
+        guard var candidate = existing else {
+            throw CSVError.invalid("This transfer candidate is no longer available.")
+        }
+        let now = Date()
+
+        func currentFlag(_ txID: UUID?) throws -> Bool? {
+            guard let txID else { return nil }
+            return try Bool.fetchOne(db, sql: "SELECT isTransfer FROM transactions WHERE id = ?", arguments: [txID.uuidString])
+        }
+
+        func setFlag(_ txID: UUID?, to value: Bool) throws {
+            guard let txID else { return }
+            try db.execute(sql: "UPDATE transactions SET isTransfer = ? WHERE id = ?", arguments: [value, txID.uuidString])
+        }
+
+        switch decision {
+        case .approved:
+            let legs = Set(candidate.legIDs)
+            if try Self.readTransferCandidates(db).contains(where: {
+                $0.id != id && $0.status == .approved && !legs.isDisjoint(with: $0.legIDs)
+            }) {
+                throw CSVError.invalid("One of these transactions already belongs to an approved transfer. Undo that approval first.")
+            }
+            if candidate.status != .approved {
+                candidate.previousOutflowIsTransfer = try currentFlag(candidate.outflowID)
+                candidate.previousSecondaryOutflowIsTransfer = try currentFlag(candidate.secondaryOutflowID)
+                candidate.previousInflowIsTransfer = try currentFlag(candidate.inflowID)
+            }
+            try setFlag(candidate.outflowID, to: true)
+            try setFlag(candidate.secondaryOutflowID, to: true)
+            try setFlag(candidate.inflowID, to: true)
+            candidate.status = .approved
+            candidate.decidedAt = now
+
+        case .rejected, .pendingReview:
+            if candidate.status == .approved {
+                if let prev = candidate.previousOutflowIsTransfer {
+                    try setFlag(candidate.outflowID, to: prev)
+                }
+                if let prevSec = candidate.previousSecondaryOutflowIsTransfer {
+                    try setFlag(candidate.secondaryOutflowID, to: prevSec)
+                }
+                if let prevIn = candidate.previousInflowIsTransfer {
+                    try setFlag(candidate.inflowID, to: prevIn)
+                }
+            }
+            candidate.status = decision
+            candidate.decidedAt = decision == .pendingReview ? nil : now
+        }
+
+        try db.execute(sql: """
+            UPDATE transfer_candidates
+            SET status = ?,
+                prev_outflow_is_transfer = ?,
+                prev_secondary_outflow_is_transfer = ?,
+                prev_inflow_is_transfer = ?,
+                decided_at = ?
+            WHERE id = ?
+            """, arguments: [
+                candidate.status.rawValue,
+                candidate.previousOutflowIsTransfer.map { $0 ? 1 : 0 },
+                candidate.previousSecondaryOutflowIsTransfer.map { $0 ? 1 : 0 },
+                candidate.previousInflowIsTransfer.map { $0 ? 1 : 0 },
+                candidate.decidedAt?.timeIntervalSince1970,
+                id.uuidString
+            ])
     }
 
     private static func readTransferCandidates(_ db: Database) throws -> [TransferCandidate] {
