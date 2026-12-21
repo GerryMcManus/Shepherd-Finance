@@ -17,15 +17,20 @@ struct AnswerChart: Equatable {
     var hidden = 0
 
     init?(turn: ConversationTurn) {
-        guard turn.status == .completed, turn.evidence.count == 1, let evidence = turn.evidence.first else { return nil }
+        // An investigation leads with its comparison.
+        guard turn.status == .completed, turn.evidence.count == 1 || turn.investigation != nil, let evidence = turn.evidence.first else { return nil }
         // An income or savings question carries spending categories too, but they don't answer it.
         if evidence.tool == .spending, let request = turn.scope?.lastTool, request.measure != .spending { return nil }
-        self.init(evidence: evidence)
+        self.init(evidence: evidence, byMonth: turn.scope?.lastTool?.grouping == .month)
     }
 
-    init?(evidence: ToolEvidence) {
+    init?(evidence: ToolEvidence, byMonth: Bool = false) {
         var figures = evidence.figures.filter(\.isDetail)
         switch evidence.tool {
+        case .spending where byMonth:
+            // Months read in order, and there can be twelve of them.
+            title = "By month"
+            guard figures.count <= 13 else { return nil }
         case .spending:
             title = "Where it went"
             figures.sort { $0.value > $1.value }
@@ -39,7 +44,7 @@ struct AnswerChart: Equatable {
         case .compareSpending:
             title = "Compared"
             figures = Array(evidence.figures.filter { !$0.isDetail && !$0.isChange }.prefix(2))
-        case .overview, .transactions:
+        case .overview, .transactions, .oneOffs:
             return nil
         }
         // Bars need one shared currency and a zero baseline.
@@ -47,7 +52,8 @@ struct AnswerChart: Equatable {
               figures.allSatisfy({ $0.unit == unit && $0.value >= 0 }),
               figures.contains(where: { $0.value > 0 }) else { return nil }
         let isComparison = evidence.tool == .compareSpending
-        bars = figures.prefix(Self.limit).enumerated().map { index, figure in
+        let shown = byMonth ? figures.count : Self.limit
+        bars = figures.prefix(shown).enumerated().map { index, figure in
             Bar(label: figure.label, value: figure.value, display: figure.display,
                 isMuted: isComparison ? index == 1 : figure.label.hasSuffix("(owed)"))
         }

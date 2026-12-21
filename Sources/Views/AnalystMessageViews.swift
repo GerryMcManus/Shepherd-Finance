@@ -37,6 +37,9 @@ struct AnswerView<Review: View>: View {
     let canRetry: Bool
     let retry: () -> Void
     var memoryChanged = false
+    /// Offered when an investigation ended early and can pick up where it stopped.
+    var continueReading: (() -> Void)?
+    var investigationError: String?
     @ViewBuilder var review: Review
     @State private var showsDetails = false
 
@@ -60,11 +63,13 @@ struct AnswerView<Review: View>: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             case .completed, .clarification, .cancelled:
-                AnswerText(text: turn.answer, result: turn.evidence.count == 1 ? turn.evidence.first?.headline : nil)
+                AnswerText(text: turn.answer, result: turn.evidence.count == 1 || turn.investigation != nil ? turn.evidence.first?.headline : nil)
             }
             if turn.status == .completed {
                 if let chart = AnswerChart(turn: turn) { AnswerChartView(chart: chart) }
                 caveats
+                if let investigation = turn.investigation { progressNotice(investigation) }
+                review
             }
             VStack(alignment: .leading, spacing: 10) {
                 footer
@@ -92,9 +97,32 @@ struct AnswerView<Review: View>: View {
         }
     }
 
+    @ViewBuilder private func progressNotice(_ investigation: Investigation) -> some View {
+        if investigation.stopNotice != nil || continueReading != nil || investigationError != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                if let notice = investigation.stopNotice {
+                    Label(notice, systemImage: investigation.canContinue ? "pause.circle" : "info.circle")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let investigationError {
+                    Label(investigationError, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let continueReading {
+                    Button("Continue", systemImage: "play.fill", action: continueReading)
+                        .help("Check more with a fresh limit. Finished steps are kept and not read again.")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(ShepherdPalette.secondary)
+        }
+    }
+
     private var details: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if !turn.evidence.isEmpty { ToolEvidenceView(evidence: turn.evidence) }
+            if let investigation = turn.investigation {
+                InvestigationEvidenceView(investigation: investigation, evidence: turn.evidence, elapsed: turn.elapsedMilliseconds)
+            } else if !turn.evidence.isEmpty { ToolEvidenceView(evidence: turn.evidence) }
             if !turn.rows.isEmpty {
                 DisclosureGroup(turn.truncated ? "Data (\(turn.rows.count) · partial)" : "Data (\(turn.rows.count))") {
                     Group {
@@ -313,6 +341,14 @@ struct AnalystSettingsView: View {
                     TextField("Unload after (seconds)", value: seconds(\.idleUnloadSeconds), format: .number)
                 }
                 GridRow {
+                    Text("Reads per answer")
+                    TextField("Reads per answer", value: Binding(
+                        get: { session.settings.readLimit ?? session.mode.defaultToolBudget },
+                        set: { value in var settings = session.settings; settings.readLimit = value; session.settings = settings }
+                    ), format: .number)
+                    .help("How many ledger reads one answer may use before it stops and offers Continue.")
+                }
+                GridRow {
                     Text("Answer voice")
                     TextField("Precise and concise", text: setting(\.voicePreference))
                         .accessibilityLabel("Answer voice")
@@ -326,7 +362,6 @@ struct AnalystSettingsView: View {
             Divider()
             Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 6) {
                 fact("Status", session.runtimeStatus.label)
-                fact("Tool budget", "\(session.mode.defaultToolBudget) read steps maximum")
                 fact("Usage", session.usageNotice)
                 if let elapsed = session.elapsed {
                     fact("Last request", elapsed.formatted(.units(allowed: [.seconds, .milliseconds])))

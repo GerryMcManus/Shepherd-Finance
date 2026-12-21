@@ -12,6 +12,7 @@ final class AnalystSession {
     private let clock: @Sendable () -> Date
     private let historyBudgetOverride: Int?
     private let executeReview: SQLAnalystService.Execute
+    private let executeInvestigation: InvestigationCoordinator.Query
     private let toolbox: FinancialToolbox?
     private let reviewGate: ReviewGate
     private let changes: (any ChangeStore)?
@@ -39,6 +40,11 @@ final class AnalystSession {
     private(set) var liveSteps: [AnalystProgress] = []
     /// Shepherd's calculated result, shown while the model's comment is still being checked.
     private(set) var liveResult: String?
+    /// Verified findings from the running investigation. Stop keeps them.
+    private var liveFindings: InvestigationDraft?
+    private var liveThread: ConversationThread?
+    /// Why Continue or an approval did not go through, by turn. The findings stay as they were.
+    private(set) var investigationErrors: [UUID: String] = [:]
     private var submittedDraft: String?
     private(set) var runtimeStatus: ModelRuntimeStatus = .unavailable
     private(set) var capabilities: ModelCapabilities = .unavailable
@@ -72,11 +78,13 @@ final class AnalystSession {
         historyBudgetOverride: Int? = nil,
         toolbox: FinancialToolbox? = nil,
         executeReview: @escaping SQLAnalystService.Execute = SQLAnalystService.readLedgerForReview,
+        executeInvestigation: @escaping InvestigationCoordinator.Query = SQLAnalystService.readLedgerForInvestigation,
         changes: (any ChangeStore)? = nil
     ) {
         self.changes = changes
         self.toolbox = toolbox
         self.executeReview = executeReview
+        self.executeInvestigation = executeInvestigation
         reviewGate = ReviewGate(clock: clock)
         self.provider = provider
         self.defaults = defaults
@@ -454,6 +462,16 @@ final class AnalystSession {
         guard !working, modelNotice == nil, let pending = pendingReview,
               let turn = turns.first(where: { $0.id == pending.turnID }) else { return }
         endReview()
+        if pending.request.trigger == .step {
+            do {
+                let authorization = try reviewGate.approve(pending.request)
+                await runTurn(questionText: turn.question, retryTurnID: turn.id, clearDraftOnSuccess: false,
+                              access: .review(authorization), resuming: findings(of: turn))
+            } catch {
+                investigationErrors[turn.id] = "This request expired before you decided. Nothing more was read."
+            }
+            return
+        }
         do {
             let authorization = try reviewGate.approve(pending.request)
             await runTurn(questionText: turn.question, retryTurnID: turn.id, clearDraftOnSuccess: false, access: .review(authorization))
@@ -463,7 +481,7 @@ final class AnalystSession {
     }
 
     func useOverviewInstead() async {
-        guard !working, modelNotice == nil, let pending = pendingReview,
+        guard !working, modelNotice == nil, let pending = pendingReview, pending.request.trigger != .step,
               let turn = turns.first(where: { $0.id == pending.turnID }) else { return }
         endReview()
         await runTurn(questionText: turn.question, retryTurnID: turn.id, clearDraftOnSuccess: false, access: .overviewOnly)
@@ -473,7 +491,46 @@ final class AnalystSession {
         guard !working, let pending = pendingReview,
               let turn = turns.first(where: { $0.id == pending.turnID }) else { return }
         endReview()
+        if pending.request.trigger == .step {
+            await declineStep(turn, area: pending.request.scope.area)
+            return
+        }
         await settleReview(turn, status: .cancelled, answer: "Review cancelled. No review was run.")
+    }
+
+    /// Keeps the findings and records that the user said no.
+    private func declineStep(_ turn: ConversationTurn, area: LedgerArea?) async {
+        guard let thread = activeThread, let index = turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        turns[index].investigation?.stop = .declined
+        turns[index].investigation?.declinedArea = area
+        turns[index].truncated = false
+        turns[index].updatedAt = clock()
+        try? await persistTurn(turns[index], thread: thread, scope: turns.last?.scope, updatedAt: turns[index].updatedAt)
+    }
+
+    // MARK: - Investigations
+
+    private func findings(of turn: ConversationTurn) -> InvestigationDraft? {
+        turn.investigation.map { InvestigationDraft(record: $0, evidence: turn.evidence, revision: turn.ledgerRevision, scope: turn.scope ?? ConversationScope()) }
+    }
+
+    func canContinue(_ turn: ConversationTurn) -> Bool {
+        turn.investigation?.canContinue == true && pendingReview?.turnID != turn.id && !isTurnStale(turn)
+    }
+
+    func beginContinuing(_ turnID: UUID) {
+        guard activeTask == nil, !working, modelNotice == nil else { return }
+        activeTask = Task { [weak self] in
+            await self?.continueInvestigation(turnID)
+            self?.releaseFinishedTask()
+        }
+    }
+
+    /// Adds to the same answer with a fresh limit. Finished reads are not repeated.
+    func continueInvestigation(_ turnID: UUID) async {
+        guard !working, modelNotice == nil, let turn = turns.first(where: { $0.id == turnID }),
+              canContinue(turn), let findings = findings(of: turn) else { return }
+        await runTurn(questionText: turn.question, retryTurnID: turnID, clearDraftOnSuccess: false, resuming: findings)
     }
 
     func beginReviewAction(_ action: @escaping @MainActor (AnalystSession) async -> Void) {
@@ -501,7 +558,8 @@ final class AnalystSession {
         questionText: String,
         retryTurnID: UUID?,
         clearDraftOnSuccess: Bool,
-        access: AnalystAccess = .ordinary
+        access: AnalystAccess = .ordinary,
+        resuming: InvestigationDraft? = nil
     ) async {
         // A new question or a retry never inherits an earlier approval.
         pendingReview = nil
@@ -516,6 +574,8 @@ final class AnalystSession {
         liveTurnID = retryTurnID
         liveSteps = []
         liveResult = nil
+        liveFindings = nil
+        if let retryTurnID { investigationErrors[retryTurnID] = nil }
         submittedDraft = clearDraftOnSuccess ? question : nil
         if clearDraftOnSuccess { question = "" }
         let requestSettings = settings
@@ -543,6 +603,8 @@ final class AnalystSession {
             inMemoryTurns[fresh.id] = []
             threads = filteredInMemoryThreads(matching: searchQuery)
         }
+
+        liveThread = targetThread
 
         let priorTurns: [ConversationTurn]
         let priorScope: ConversationScope?
@@ -594,10 +656,10 @@ final class AnalystSession {
 
         let service = SQLAnalystService(provider: provider, model: turnModel, settings: requestSettings, mode: turnMode,
                                         toolbox: toolbox, memory: memory, offersChanges: changes != nil,
-                                        execute: execute, executeReview: executeReview)
+                                        execute: execute, executeReview: executeReview, executeInvestigation: executeInvestigation)
 
         do {
-            let output = try await service.answerTurn(question: questionText, context: promptContext, access: access) { [weak self] update in
+            let output = try await service.answerTurn(question: questionText, context: promptContext, access: access, resuming: resuming) { [weak self] update in
                 await self?.record(progress: update, for: request)
             }
             guard activeRequest == request,
@@ -641,6 +703,7 @@ final class AnalystSession {
                 edited.proposalID = preview?.id
                 edited.memoryID = suggestion?.id
                 edited.memoryRevision = memoryRevision
+                edited.investigation = output.investigation
                 edited.elapsedMilliseconds = elapsedMs
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -667,7 +730,8 @@ final class AnalystSession {
                     evidence: output.evidence,
                     proposalID: preview?.id,
                     memoryID: suggestion?.id,
-                    memoryRevision: memoryRevision
+                    memoryRevision: memoryRevision,
+                    investigation: output.investigation
                 )
                 turns.append(freshTurn)
                 updatedTurn = freshTurn
@@ -698,6 +762,12 @@ final class AnalystSession {
             guard activeRequest == request,
                   !deletedThreadIDs.contains(targetThread.id),
                   activeThreadID == targetThread.id else { return }
+            if resuming != nil, let retryTurnID {
+                // The findings already shown are still good.
+                investigationErrors[retryTurnID] = "Shepherd couldn’t continue. \(error.localizedDescription)"
+                restorePreviousPresentation(activeThreadID: targetThread.id)
+                return
+            }
             let failureMessage = "Unable to answer: \(error.localizedDescription)"
             let now = clock()
             let failedTurn: ConversationTurn
@@ -712,6 +782,7 @@ final class AnalystSession {
                 edited.truncated = false
                 edited.evidence = []
                 edited.memoryRevision = nil
+                edited.investigation = nil
                 edited.ledgerRevision = answeredRevision
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -758,8 +829,12 @@ final class AnalystSession {
         _ turn: ConversationTurn,
         thread: ConversationThread,
         scope: ConversationScope?,
-        updatedAt: Date
+        updatedAt: Date,
+        allTurns: [ConversationTurn]? = nil
     ) async throws {
+        // Stop saves in the background, when another thread may already be open.
+        let turns = allTurns ?? self.turns
+        guard !deletedThreadIDs.contains(thread.id) else { return }
         var updatedThread = thread
         updatedThread.updatedAt = updatedAt
         updatedThread.scope = scope
@@ -785,21 +860,46 @@ final class AnalystSession {
     func stop() {
         guard let request = activeRequest else { return }
         let currentID = activeThreadID
+        let kept = keepFindings()
         endReview()
         activeRequest = nil
         activeTask?.cancel(); activeTask = nil
         startedAt = nil
         progress = nil
         elapsed = nil
-        restoreDraft()
+        if kept { presentationBeforeRequest = nil } else { restoreDraft() }
         endLiveTurn()
-        restorePreviousPresentation(activeThreadID: currentID)
+        if !kept { restorePreviousPresentation(activeThreadID: currentID) }
         // The request token above also rejects a provider that ignores cancellation.
         _ = request
     }
 
+    /// Saves what a stopped investigation had already verified. False when there is nothing to keep.
+    private func keepFindings() -> Bool {
+        guard let liveFindings, let liveThread, let question = liveQuestion, activeThreadID == liveThread.id,
+              !deletedThreadIDs.contains(liveThread.id) else { return false }
+        let output = liveFindings.output, now = clock()
+        let old = turns.firstIndex { $0.id == liveTurnID }
+        var turn = old.map { turns[$0] } ?? ConversationTurn(
+            id: UUID(), threadID: liveThread.id, sequence: (turns.map(\.sequence).max() ?? -1) + 1, question: question, answer: "", status: .completed,
+            model: turnModel, mode: turnMode, sql: "", rows: [], truncated: true, scope: nil, ledgerRevision: 0, createdAt: now, updatedAt: now)
+        turn.answer = output.answer; turn.status = output.status; turn.model = turnModel; turn.mode = turnMode
+        turn.sql = ""; turn.rows = []; turn.truncated = output.truncated; turn.scope = output.resolvedScope
+        turn.evidence = output.evidence; turn.ledgerRevision = liveFindings.revision; turn.investigation = output.investigation
+        turn.memoryRevision = nil; turn.updatedAt = now
+        turn.elapsedMilliseconds = startedAt.map { Int($0.duration(to: .now) / .milliseconds(1)) }
+        if let old { turns[old] = turn } else { turns.append(turn) }
+        (answer, sql, rows, failed) = (turn.answer, "", [], false)
+        inMemoryTurns[liveThread.id] = turns
+        let saved = turns
+        Task { try? await persistTurn(turn, thread: liveThread, scope: saved.last?.scope, updatedAt: now, allTurns: saved) }
+        return true
+    }
+
     private func record(progress: AnalystProgress, for request: UUID) {
         guard activeRequest == request else { return }
+        if case .investigated(let findings) = progress { liveFindings = findings; return }
+        if liveSteps.last == .choosingStep { liveSteps.removeLast() }
         if case .calculated(let result) = progress { liveResult = result; return }
         self.progress = progress
         if case .reviewing = progress, case .reviewing? = liveSteps.last { liveSteps.removeLast() }
@@ -811,6 +911,8 @@ final class AnalystSession {
         liveTurnID = nil
         liveSteps = []
         liveResult = nil
+        liveFindings = nil
+        liveThread = nil
         submittedDraft = nil
     }
 
@@ -1033,9 +1135,12 @@ struct AnalystChatView: View {
                     isStale: session.isTurnStale(turn),
                     canRetry: !session.working && session.modelNotice == nil,
                     retry: { session.beginRetryTurn(turn.id) },
-                    memoryChanged: session.usesChangedMemory(turn)
+                    memoryChanged: session.usesChangedMemory(turn),
+                    continueReading: session.canContinue(turn) ? { session.beginContinuing(turn.id) } : nil,
+                    investigationError: session.investigationErrors[turn.id]
                 ) {
-                    if turn.status == .proposal { changeCard(turn) } else { reviewRequest(turn) }
+                    if turn.status == .proposal { changeCard(turn) }
+                    else if turn.status == .reviewRequired || session.pendingReview?.turnID == turn.id { reviewRequest(turn) }
                 }
             }
         }

@@ -13,6 +13,36 @@ struct LedgerResult: Sendable, ExpressibleByArrayLiteral {
 /// What one custom query may read. Ordinary questions stay in one area of the ledger.
 enum LedgerAccess: Sendable {
     case targeted, approvedReview
+    /// One step of an investigation. It sees only the purchases that question is about.
+    case investigation(LedgerWindow)
+}
+
+/// The days and accounts one investigation may read, enforced by the reader and not by the query.
+struct LedgerWindow: Equatable, Sendable {
+    var start: LedgerDay
+    var end: LedgerDay
+    var accountIDs: Set<UUID>?
+
+    static let schema = """
+        accounts(id, isActive, kind, name)
+        categories(id, name)
+        transactions(accountID, amount, category, id, isTransfer, merchant, needsReview, postedAt)
+        """
+
+    /// Hides the real tables behind narrowed ones. It contains only numbers and account IDs, never text from a query.
+    fileprivate var prefix: String {
+        let ids = accountIDs.map { $0.map { "'\($0.uuidString)'" }.sorted().joined(separator: ", ") }
+        func only(_ column: String) -> String { ids.map { " AND \(column) IN (\($0))" } ?? "" }
+        let from = Int(start.startOfDay(in: LedgerCalendar.gmt).timeIntervalSince1970)
+        let to = Int(end.exclusiveNextDayStart(in: LedgerCalendar.gmt).timeIntervalSince1970)
+        return """
+            WITH transactions AS (SELECT id, accountID, postedAt, merchant, amount, category, needsReview, isTransfer FROM main.transactions
+            WHERE postedAt >= \(from) AND postedAt < \(to)\(only("accountID"))),
+            accounts AS (SELECT id, name, kind, isActive FROM main.accounts WHERE 1\(only("id"))),
+            categories AS (SELECT id, name FROM main.categories)
+
+            """
+    }
 }
 
 enum LedgerReadError: LocalizedError {
@@ -62,7 +92,13 @@ struct LedgerReader: Sendable {
     /// Tables the authorizer saw while a statement was prepared, subqueries included.
     private final class TablesRead {
         var names: Set<String> = []
-        var needsReview: Bool { names.isSuperset(of: ["transactions", "holdings"]) }
+        func needsReview(_ access: LedgerAccess) -> Bool {
+            switch access {
+            case .approvedReview: false
+            case .targeted: names.isSuperset(of: ["transactions", "holdings"])
+            case .investigation: names.contains("holdings")
+            }
+        }
     }
 
     private static func restrict(_ db: OpaquePointer, recording tables: TablesRead) throws {
@@ -114,6 +150,16 @@ struct LedgerReader: Sendable {
 
     func read(_ sql: String, limits: Limits = Limits(), access: LedgerAccess = .targeted) async throws -> LedgerResult {
         try Task.checkCancellation()
+        var limits = limits
+        var prefix = ""
+        if case .investigation(let window) = access {
+            // Naming the schema is the only way around the narrowed tables.
+            guard sql.range(of: #"\bmain\b"#, options: [.regularExpression, .caseInsensitive]) == nil else { throw LedgerReadError.forbidden }
+            prefix = window.prefix
+            limits.rows = min(limits.rows, 50)
+            limits.bytes = min(limits.bytes, 16 * 1024)
+        }
+        let (bounds, scope) = (limits, prefix)
         do {
             // GRDB interrupts the active statement when the awaiting task is cancelled.
             let result = try await queue.unsafeRead { database in
@@ -124,8 +170,8 @@ struct LedgerReader: Sendable {
                     sqlite3_set_authorizer(db, nil, nil)
                     withExtendedLifetime(tables) {}
                 }
-                return try Self.run(sql, limits: limits, db: db) {
-                    if access == .targeted, tables.needsReview { throw LedgerReadError.needsReview }
+                return try Self.run(sql, prefix: scope, limits: bounds, db: db) {
+                    if tables.needsReview(access) { throw LedgerReadError.needsReview }
                 }
             }
             try Task.checkCancellation()
@@ -136,7 +182,7 @@ struct LedgerReader: Sendable {
         }
     }
 
-    private static func run(_ sql: String, limits: Limits, db: OpaquePointer,
+    private static func run(_ sql: String, prefix: String, limits: Limits, db: OpaquePointer,
                             authorize: () throws -> Void) throws -> LedgerResult {
         let budget = Budget(limits)
         try budget.check()
@@ -152,7 +198,7 @@ struct LedgerReader: Sendable {
             withExtendedLifetime(budget) {}
         }
         var statement: OpaquePointer?
-        let status = sqlite3_prepare_v3(db, sql, -1, UInt32(SQLITE_PREPARE_NO_VTAB), &statement, nil)
+        let status = sqlite3_prepare_v3(db, prefix + sql, -1, UInt32(SQLITE_PREPARE_NO_VTAB), &statement, nil)
         defer { sqlite3_finalize(statement) }
         try budget.check()
         guard status == SQLITE_OK, let statement else {

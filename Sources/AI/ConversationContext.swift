@@ -86,6 +86,8 @@ struct ConversationTurn: Identifiable, Equatable, Codable, Sendable {
     var memoryID: UUID?
     /// Set when approved memories helped word this answer.
     var memoryRevision: Int64?
+    /// The steps behind an answer that took several reads.
+    var investigation: Investigation?
 
     func isStale(currentRevision: Int64) -> Bool {
         status == .completed && !(sql.isEmpty && evidence.isEmpty) && ledgerRevision < currentRevision

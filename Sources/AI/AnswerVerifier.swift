@@ -63,6 +63,11 @@ enum AnswerVerifier {
         return !claimed.isEmpty && claimed.isSubset(of: numbers(headline))
     }
 
+    /// Records show what changed. A reason the ledger can't show is dropped.
+    static func claimsCause(_ prose: String) -> Bool {
+        matches(prose.lowercased(), #"\b(because|due to|owing to|caused?|thanks to|likely|probably|perhaps|maybe|might|suggests?|suggesting|indicates?|implies|seems?)\b"#)
+    }
+
     private static func number(_ text: String) -> Decimal? {
         guard text.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil else { return nil }
         return Decimal(string: text, locale: Locale(identifier: "en_US_POSIX"))

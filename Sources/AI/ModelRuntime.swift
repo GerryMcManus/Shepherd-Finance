@@ -25,6 +25,8 @@ struct ModelRuntimeSettings: Codable, Equatable, Sendable {
     var timeoutSeconds: TimeInterval
     var idleUnloadSeconds: TimeInterval
     var voicePreference: String = "Precise and concise"
+    /// The user's own limit on ledger reads per answer. Nil uses the mode's.
+    var readLimit: Int?
 
     static let standard = AnalystMode.balanced.defaults
 
@@ -33,6 +35,7 @@ struct ModelRuntimeSettings: Codable, Equatable, Sendable {
         result.contextTokens = min(max(contextTokens, 256), 32_768)
         result.timeoutSeconds = min(max(timeoutSeconds, 5), 600)
         result.idleUnloadSeconds = min(max(idleUnloadSeconds, 0), 3_600)
+        result.readLimit = readLimit.map { min(max($0, 1), 32) }
         result.voicePreference = voicePreference.trimmingCharacters(in: .whitespacesAndNewlines)
         return result
     }
@@ -103,6 +106,10 @@ enum AnalystProgress: Equatable, Sendable {
     case reviewing(Int, Int)
     /// The app's own result, ready before the model's optional comment has been checked.
     case calculated(String)
+    case choosingStep
+    case investigating(String, Int, Int)
+    /// Verified findings so far, kept if the user stops.
+    case investigated(InvestigationDraft)
 
     var label: String {
         switch self {
@@ -110,7 +117,9 @@ enum AnalystProgress: Equatable, Sendable {
         case .repairingQuery: "Correcting the request"
         case .readingLedger: "Reading the ledger"
         case .summarizing: "Checking the wording against the results"
-        case .calculating, .calculated: "Calculating from your ledger"
+        case .calculating, .calculated, .investigated: "Calculating from your ledger"
+        case .choosingStep: "Deciding what to check next"
+        case .investigating(let title, let read, let limit): "\(title) · read \(read) of up to \(limit)"
         case .reviewing(let step, let total): "Reviewing, step \(step) of \(total)"
         }
     }

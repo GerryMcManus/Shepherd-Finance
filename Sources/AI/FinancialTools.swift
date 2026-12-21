@@ -3,6 +3,7 @@ import Foundation
 enum FinancialToolName: String, Codable, CaseIterable, Sendable {
     case overview, balances, transactions, spending, runway, portfolio
     case compareSpending = "compare_spending"
+    case oneOffs = "one_offs"
 
     var title: String {
         switch self {
@@ -11,6 +12,7 @@ enum FinancialToolName: String, Codable, CaseIterable, Sendable {
         case .transactions: "Transaction search"
         case .spending: "Income and spending"
         case .compareSpending: "Period comparison"
+        case .oneOffs: "One-off purchases"
         case .runway: "Emergency runway"
         case .portfolio: "Portfolio"
         }
@@ -20,7 +22,7 @@ enum FinancialToolName: String, Codable, CaseIterable, Sendable {
 /// A read the app can perform. Nothing here grants access. `ReviewPolicy` decides that.
 struct FinancialToolRequest: Codable, Equatable, Sendable {
     enum Measure: String, Codable, Sendable { case spending, income, surplus, savingsRate }
-    enum Grouping: String, Codable, Sendable { case category, merchant }
+    enum Grouping: String, Codable, Sendable { case category, merchant, month }
     enum Order: String, Codable, Sendable { case recent, largest }
 
     var tool: FinancialToolName
@@ -80,6 +82,8 @@ struct ToolEvidence: Codable, Equatable, Sendable {
     var calculation: String
     var figures: [ToolFigure] = []
     var notes: [String] = []
+    /// Set when one side of a comparison has nothing posted, so the change may only be a missing statement.
+    var hasEmptyPeriod: Bool?
 }
 
 struct ToolResult: Sendable {
@@ -99,8 +103,16 @@ struct FinancialToolbox: Sendable {
     var load: @Sendable () async throws -> LedgerSnapshotRead
     var policy = FinancialCalculationPolicy()
     var clock: @Sendable () -> Date = { Date() }
+    /// Reads only the revision. Without it, the whole snapshot is read again to compare revisions.
+    var revision: (@Sendable () async throws -> Int64)?
 
-    static let live = FinancialToolbox(load: { try await DatabaseManager.shared.readLedgerSnapshot() })
+    func currentRevision() async throws -> Int64 {
+        if let revision { return try await revision() }
+        return try await load().revision
+    }
+
+    static let live = FinancialToolbox(load: { try await DatabaseManager.shared.readLedgerSnapshot() },
+                                       revision: { try await DatabaseManager.shared.fetchLedgerRevision() })
 }
 
 enum ToolFormat {
@@ -130,6 +142,7 @@ struct FinancialToolRunner {
         case .transactions: transactions(request)
         case .spending: spending(request)
         case .compareSpending: comparison(request)
+        case .oneOffs: oneOffs(request)
         case .runway: runway(request)
         case .portfolio: portfolio(request)
         }
@@ -358,6 +371,7 @@ struct FinancialToolRunner {
     }
 
     private func spending(_ request: FinancialToolRequest) -> ToolResult {
+        if request.grouping == .month { return monthly(request) }
         let scope = resolve(request.period ?? .currentMonthToDate)
         let breakdown = SpendingAnalysis.breakdown(
             snapshot: snapshot, scope: scope, asOf: now, filter: flowFilter(request),
@@ -453,6 +467,73 @@ struct FinancialToolRunner {
         return ToolResult(evidence: output, rows: rows(support), totalRows: support.count)
     }
 
+    /// Each calendar month in the period, so “which month cost the most?” is answered, not the period's total.
+    private func monthly(_ request: FinancialToolRequest) -> ToolResult {
+        let scope = resolve(request.period ?? .trailing12Months)
+        let income = request.measure == .income && subject(request) == nil
+        let calculation = income ? "Income for each calendar month, with the dashboard’s rules."
+            : "Posted purchases less refunds for each calendar month, with the dashboard’s rules. Transfers, card payments and pending items are left out."
+        func result(_ headline: String, _ completeness: CoverageCompleteness) -> ToolResult {
+            ToolResult(evidence: evidence(request, headline: headline, period: scope.label, completeness: completeness, calculation: calculation))
+        }
+        guard let start = scope.startDay, let end = scope.endDay, start <= end else { return result("There are no months in this period.", .missing) }
+
+        var months: [(label: String, breakdown: SpendingBreakdown, partial: Bool)] = []
+        var month = start.yearMonth
+        while month <= end.yearMonth, months.count < 36 {
+            let first = max(month.firstDay, start), last = min(month.lastDay, end)
+            let partial = first != month.firstDay || last != month.lastDay
+            let piece = partial ? resolve(.custom(start: first, end: last)) : resolve(.month(year: month.year, month: month.month))
+            let breakdown = SpendingAnalysis.breakdown(snapshot: snapshot, scope: piece, asOf: now, filter: flowFilter(request),
+                                                       category: request.category, merchant: request.merchant, policy: policy)
+            months.append((month.label() + (partial ? " (part)" : ""), breakdown, partial))
+            month = month.addingMonths(1)
+        }
+        // Months with nothing posted may just be missing statements, so they aren't ranked.
+        let posted = months.filter { $0.breakdown.flow.coverage.completeness != .missing }
+        let codes = Set(posted.compactMap { $0.breakdown.currency?.description })
+        guard !posted.isEmpty else { return result("Nothing is posted in \(scope.label).", .missing) }
+        guard codes.count == 1, let code = codes.first, posted.allSatisfy({ $0.breakdown.flow.singleCurrencyResult != nil }) else {
+            return result("These months use different currencies, so they can’t be ranked together.", .mixedCurrencies)
+        }
+        func amount(_ item: SpendingBreakdown) -> Decimal { income ? (item.flow.singleCurrencyResult?.income ?? 0) : item.net }
+        let ranked = posted.sorted { (amount($1.breakdown), $0.label) < (amount($0.breakdown), $1.label) }
+        let top = ranked[0], bottom = ranked[ranked.count - 1]
+        let noun = income ? "income" : subject(request).map { "spending on \($0)" } ?? "spending"
+        var headline = "\(top.label) had the highest \(noun) in \(scope.label), at \(ToolFormat.money(amount(top.breakdown), code))."
+        if ranked.count > 1 {
+            headline += " The lowest was \(bottom.label), at \(ToolFormat.money(amount(bottom.breakdown), code))."
+        }
+        var completeness = posted.count < months.count ? CoverageCompleteness.partial : .complete
+        var notes: [String] = []
+        // Pay filed as spending makes a month look cheaper than it was, so the ranking can't be trusted.
+        if !income, let misfiled = posted.first(where: { $0.breakdown.flow.misfiledDeposits != nil }), let warning = misfiled.breakdown.flow.misfiledDeposits {
+            headline += " This ranking may be wrong. In \(misfiled.label), \(warning.message)"
+            completeness = .partial
+        }
+        let empty = months.filter { $0.breakdown.flow.coverage.completeness == .missing }.map(\.label)
+        if !empty.isEmpty { notes.append("Nothing is posted in \(ToolFormat.list(empty)), so those months aren’t ranked.") }
+        if months.contains(where: \.partial) { notes.append("Months marked “part” are only partly inside the period, or still in progress.") }
+        let uncategorized = posted.reduce(Decimal.zero) { $0 + ($1.breakdown.flow.singleCurrencyResult?.unclassified.outflows ?? 0) }
+        if !income, uncategorized != 0 { notes.append("\(ToolFormat.money(uncategorized, code)) going out has no category, so it isn’t counted in any month.") }
+
+        var output = result(headline, completeness)
+        let unit = ToolFigure.Unit.money(code)
+        let subjects = [request.category, request.merchant].compactMap { $0 } + (income ? ["income", "earned"] : ["spending", "spent", "spend"])
+        output.evidence.figures = [
+            ToolFigure(label: "Highest month, \(top.label)", value: amount(top.breakdown), unit: unit, basis: .posted, subjects: subjects + ["highest", "most"]),
+            ToolFigure(label: "Lowest month, \(bottom.label)", value: amount(bottom.breakdown), unit: unit, basis: .posted, subjects: ["lowest", "least"])
+        ] + posted.map {
+            ToolFigure(label: $0.label, value: amount($0.breakdown), unit: unit, basis: .posted,
+                       subjects: [$0.label, String($0.label.prefix(3))], isDetail: true)
+        }
+        output.evidence.notes = notes
+        let support = income ? [] : top.breakdown.rows
+        output.rows = rows(support)
+        output.totalRows = support.count
+        return output
+    }
+
     private func refundsExceedPurchases(by net: Decimal, code: String, subject: String?, period: String) -> String {
         "Refunds\(subject.map { " for \($0)" } ?? "") were \(ToolFormat.money(-net, code)) more than purchases in \(period)."
     }
@@ -470,28 +551,57 @@ struct FinancialToolRunner {
 
     // MARK: Comparison
 
-    private func comparison(_ request: FinancialToolRequest) -> ToolResult {
-        let calculation = "Posted purchases less refunds in each period. Transfers and pending items are left out. A period still in progress is compared with the same number of days."
+    private struct ComparedPeriods {
+        var scopes: (current: LedgerDateScope, baseline: LedgerDateScope)
+        var current: SpendingBreakdown
+        var baseline: SpendingBreakdown
+        var code: String
+        var period: String { "\(scopes.current.label) and \(scopes.baseline.label)" }
+        /// Nothing at all is posted in these periods, which usually means a missing statement.
+        var emptyPeriods: [String] {
+            [(current, scopes.current), (baseline, scopes.baseline)]
+                .filter { $0.0.flow.coverage.completeness == .missing }.map(\.1.label)
+        }
+    }
+
+    private enum PeriodReads {
+        case ready(ComparedPeriods)
+        case unavailable(ToolResult)
+    }
+
+    private func comparePeriods(_ request: FinancialToolRequest, calculation: String) -> PeriodReads {
         guard let scopes = SpendingAnalysis.comparisonScopes(
             current: request.period ?? .currentMonthToDate, baseline: request.baseline, snapshot: snapshot, asOf: now, policy: policy
         ) else {
-            return ToolResult(evidence: evidence(request, headline: "There is no earlier period to compare with.",
-                                                 period: "All time", completeness: .missing, calculation: calculation))
+            return .unavailable(ToolResult(evidence: evidence(request, headline: "There is no earlier period to compare with.",
+                                                              period: "All time", completeness: .missing, calculation: calculation)))
         }
         func breakdown(_ scope: LedgerDateScope) -> SpendingBreakdown {
             SpendingAnalysis.breakdown(snapshot: snapshot, scope: scope, asOf: now, filter: flowFilter(request),
                                        category: request.category, merchant: request.merchant, policy: policy)
         }
         let current = breakdown(scopes.current), baseline = breakdown(scopes.baseline)
-        let period = "\(scopes.current.label) and \(scopes.baseline.label)"
         let codes = Set([current, baseline].compactMap { $0.currency?.description })
         // An empty period has no currency of its own. One that mixes currencies can't be compared.
         guard codes.count == 1, let code = codes.first,
               [current, baseline].allSatisfy({ $0.currency != nil || $0.rows.isEmpty && $0.flow.byCurrency.allSatisfy { $0.postedMovement.transactionCount == 0 } }) else {
             let message = current.flow.currencyResolution.explanation ?? baseline.flow.currencyResolution.explanation
-            return ToolResult(evidence: evidence(request, headline: message ?? "These periods can’t be compared in one currency.",
-                                                 period: period, completeness: .mixedCurrencies, calculation: calculation))
+            return .unavailable(ToolResult(evidence: evidence(
+                request, headline: message ?? "These periods can’t be compared in one currency.",
+                period: "\(scopes.current.label) and \(scopes.baseline.label)", completeness: .mixedCurrencies, calculation: calculation)))
         }
+        return .ready(ComparedPeriods(scopes: scopes, current: current, baseline: baseline, code: code))
+    }
+
+    private func comparison(_ request: FinancialToolRequest) -> ToolResult {
+        let calculation = "Posted purchases less refunds in each period. Transfers and pending items are left out. A period still in progress is compared with the same number of days."
+        let compared: ComparedPeriods
+        switch comparePeriods(request, calculation: calculation) {
+        case .ready(let value): compared = value
+        case .unavailable(let result): return result
+        }
+        let (scopes, current, baseline, code) = (compared.scopes, compared.current, compared.baseline, compared.code)
+        let period = compared.period
         let unit = ToolFigure.Unit.money(code)
         let measuresIncome = request.measure == .income && subject(request) == nil
         let noun = measuresIncome ? "Income" : (subject(request).map { "Spending on \($0)" } ?? "Spending")
@@ -502,8 +612,7 @@ struct FinancialToolRunner {
             current: amount(current), baseline: amount(baseline),
             metricName: noun.lowercased(), baselineLabel: scopes.baseline.label
         )
-        let emptyPeriods = [(current, scopes.current), (baseline, scopes.baseline)]
-            .filter { $0.0.flow.coverage.completeness == .missing }.map(\.1.label)
+        let emptyPeriods = compared.emptyPeriods
         var headline = "\(noun) was \(ToolFormat.money(delta.current, code)) in \(scopes.current.label) and \(ToolFormat.money(delta.baseline, code)) in \(scopes.baseline.label), "
         if delta.difference == 0 { headline += "the same amount." }
         else { headline += "\(delta.difference > 0 ? "up" : "down") \(ToolFormat.money(abs(delta.difference), code))\(percent(delta))." }
@@ -541,6 +650,7 @@ struct FinancialToolRunner {
             calculation: calculation
         )
         output.figures = emptyPeriods.count == 2 ? [] : figures
+        output.hasEmptyPeriod = !emptyPeriods.isEmpty
         output.notes = flowNotes(current.flow)
         if delta.percentChange == nil, delta.difference != 0 {
             output.notes.append("There is no percentage because the earlier amount is zero.")
@@ -568,6 +678,87 @@ struct FinancialToolRunner {
             let first = abs($0.current - $0.baseline), second = abs($1.current - $1.baseline)
             return first == second ? $0.name < $1.name : first > second
         }
+    }
+
+    // MARK: One-off purchases
+
+    /// “SOFA WORLD #12” and “Sofa World” are the same place.
+    private static func merchantKey(_ merchant: String) -> String {
+        let words = merchant.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty && !$0.contains(where: \.isNumber) }
+        return words.isEmpty ? merchant.lowercased() : words.joined(separator: " ")
+    }
+
+    /// Finds large purchases that don't repeat, in whichever period cost more, and compares both periods without them.
+    private func oneOffs(_ request: FinancialToolRequest) -> ToolResult {
+        let calculation = "A purchase counts as a one-off when it is at least a fifth of the change and 5% of that period’s spending, and either nothing else was bought there in the year before or it is at least three times any other purchase there."
+        let compared: ComparedPeriods
+        switch comparePeriods(request, calculation: calculation) {
+        case .ready(let value): compared = value
+        case .unavailable(let result): return result
+        }
+        let (current, baseline, code) = (compared.current, compared.baseline, compared.code)
+        let isLater = current.net >= baseline.net
+        let target = isLater ? current : baseline
+        let scope = isLater ? compared.scopes.current : compared.scopes.baseline
+        func result(_ headline: String, _ completeness: CoverageCompleteness) -> ToolResult {
+            ToolResult(evidence: evidence(request, headline: headline, period: compared.period, completeness: completeness, calculation: calculation))
+        }
+        guard let start = scope.startDay, let end = compared.scopes.current.endDay, !target.rows.isEmpty else {
+            return result("There are no purchases to check for one-offs.", .missing)
+        }
+        let history = SpendingAnalysis.breakdown(
+            snapshot: snapshot, scope: resolve(.custom(start: start.addingDays(-365), end: end)), asOf: now, filter: flowFilter(request),
+            category: request.category, merchant: request.merchant, policy: policy
+        ).rows
+        // With under four weeks of earlier purchases, everything would look new.
+        guard let earliest = history.map(\.postedDay).min(), earliest <= start.addingDays(-28) else {
+            return result("There isn’t enough earlier history to tell which purchases are one-offs.", .missing)
+        }
+
+        let floor = max(abs(current.net - baseline.net) / 5, target.net / 20)
+        let past = Dictionary(grouping: history) { Self.merchantKey($0.transaction.merchant) }
+        let found: [(row: ClassifiedTransaction, amount: Decimal, isNew: Bool)] = target.rows.compactMap { row in
+            let price = -row.transaction.amount
+            guard price > 0 else { return nil }
+            let key = Self.merchantKey(row.transaction.merchant)
+            // A purchase that was refunded only costs what was kept.
+            let kept = target.rows.filter { Self.merchantKey($0.transaction.merchant) == key }.reduce(Decimal.zero) { $0 - $1.transaction.amount }
+            let amount = min(price, kept)
+            let others = (past[key] ?? []).filter { $0.transaction.id != row.transaction.id && $0.transaction.amount < 0 }.map { -$0.transaction.amount }
+            guard amount > 0, amount >= floor, others.allSatisfy({ price >= $0 * 3 }) else { return nil }
+            return (row, amount, others.isEmpty)
+        }.sorted { ($1.amount, $0.row.transaction.merchant) < ($0.amount, $1.row.transaction.merchant) }.prefix(3).map { $0 }
+
+        var output = result("No single purchase in \(scope.label) stands out as a one-off.",
+                            worse(current.flow.coverage.completeness, baseline.flow.coverage.completeness))
+        output.evidence.hasEmptyPeriod = !compared.emptyPeriods.isEmpty
+        output.evidence.notes = ["Purchases since \(earliest.isoString) were checked. A yearly bill, or the first payment of a new regular bill, can look like a one-off."]
+        guard !found.isEmpty else { return output }
+
+        let total = found.reduce(Decimal.zero) { $0 + $1.amount }
+        let later = current.net - (isLater ? total : 0), earlier = baseline.net - (isLater ? 0 : total)
+        let unit = ToolFigure.Unit.money(code)
+        let names = found.map { "\(ToolFormat.money($0.amount, code)) at \($0.row.transaction.merchant) on \($0.row.postedDay.isoString)" }
+        let gap = later - earlier
+        output.evidence.headline = "\(names.formatted(.list(type: .and))) \(found.count == 1 ? "looks like a one-off" : "look like one-offs"). "
+            + "Without \(found.count == 1 ? "it" : "them"), spending would have been \(ToolFormat.money(later, code)) in \(compared.scopes.current.label) and \(ToolFormat.money(earlier, code)) in \(compared.scopes.baseline.label), "
+            + (gap == 0 ? "the same amount." : "\(gap > 0 ? "up" : "down") \(ToolFormat.money(abs(gap), code)).")
+        output.evidence.figures = [
+            ToolFigure(label: "\(compared.scopes.current.label), without one-offs", value: later, unit: unit, basis: .calculated, subjects: ["without"]),
+            ToolFigure(label: "\(compared.scopes.baseline.label), without one-offs", value: earlier, unit: unit, basis: .calculated, subjects: ["without"]),
+            ToolFigure(label: "Change, without one-offs", value: gap, unit: unit, basis: .calculated, subjects: ["without"], isChange: true)
+        ] + found.map {
+            ToolFigure(label: "\($0.row.transaction.merchant), \($0.row.postedDay.isoString)", value: $0.amount, unit: unit, basis: .posted,
+                       subjects: [$0.row.transaction.merchant], isDetail: true)
+        }
+        output.evidence.notes += found.map {
+            $0.isNew ? "\($0.row.transaction.merchant): no other purchase there in those records."
+                : "\($0.row.transaction.merchant): at least three times any other purchase there."
+        }
+        output.rows = rows(found.map(\.row))
+        output.totalRows = found.count
+        return output
     }
 
     // MARK: Transactions

@@ -81,7 +81,13 @@ struct QuestionRouter {
                 allowed = ["save", "saved", "surplus"]
             }
             if comparing, request.measure == .surplus || request.measure == .savingsRate { return nil }
-            if has("merchant", "merchants", "store", "stores", "shop", "shops", "where") {
+            // “Which month…” ranks months. Without this, “month” is filler and the period's total would answer a different question.
+            if Self.normalize(question).range(of: #"\b(which|what) months?\b|\b(each|every|per|by) month\b|\bmonthly\b|\bmonth by month\b"#, options: .regularExpression) != nil {
+                guard !comparing, request.measure == .spending || request.measure == .income else { return nil }
+                request.grouping = .month
+                allowed.formUnion(["which", "each", "every", "per", "by", "monthly", "most", "least", "highest", "lowest", "biggest", "largest",
+                                   "smallest", "top", "had", "was", "were", "expensive", "cheapest", "costliest"])
+            } else if has("merchant", "merchants", "store", "stores", "shop", "shops", "where") {
                 guard !comparing else { return nil }
                 request.grouping = .merchant
                 allowed.formUnion(["merchant", "merchants", "store", "stores", "shop", "shops", "where"])
@@ -132,7 +138,7 @@ struct QuestionRouter {
             request.period = nil; request.baseline = nil
         case .overview, .transactions, .spending:
             request.period = scope.period.map(preset); request.baseline = nil
-        case .compareSpending:
+        case .compareSpending, .oneOffs:
             if scope.isComparison, let period = scope.period, let previous = scope.previousPeriod {
                 request.period = preset(period); request.baseline = preset(previous)
             } else if let period = scope.period {
@@ -268,7 +274,7 @@ struct QuestionRouter {
         Prefer a tool. Shepherd calculates it with the same rules as the dashboard. Return JSON such as
         {"tool":"spending","period":"2026-11","category":"Groceries"}. Tools:
         overview: net worth, income, spending and runway. balances: account balances and debts. runway: how long cash lasts.
-        spending: totals; optional "measure" of spending, income, surplus or savings_rate; "group_by" of merchant to rank merchants.
+        spending: totals; optional "measure" of spending, income, surplus or savings_rate; "group_by" of merchant to rank merchants, or month for each month's total.
         compare_spending: two periods; use "period" and "compare_to". transactions: find or list; "order" of recent or largest.
         portfolio: holdings, value, returns and risk.
         Optional: "category", "merchant" and "account" text, and "period": this_month, last_month, last_30_days, this_year,

@@ -2,7 +2,7 @@
 
 [Roadmap](ROADMAP.md) · [Spec](SPEC.md) · [Prompts](PROMPTS.md)
 
-**Next chat** — [10](PROMPTS.md#phase-10). Phases 01–09 are verified. Before starting, do the short manual check in the last entry.
+**Next chat** — [11](PROMPTS.md#phase-11). Phases 01–10 are verified. Before starting, do the short manual check in the last entry.
 
 ## Phase tracker
 
@@ -19,7 +19,7 @@ Update the row after each chat. Use Planned, In progress, Blocked, Verified or D
 | [07](PROMPTS.md#phase-07) | Dashboard and date ranges | Verified | `DashboardReport`, upgraded `DashboardView`/`DashboardSheets`, `AppState.financialSnapshot`, row-level drill-downs, date/account filters, full offline suite (118 passed, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [08](PROMPTS.md#phase-08) | Verified financial tools and review consent | Verified | Seven typed tools on the dashboard’s services, answer checks, one-time review approval, encrypted migration v10, full offline suite (164 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [09](PROMPTS.md#phase-09) | Approved memory and change proposals | Verified | Typed previews with Apply, stale checks and undo, encrypted memory manager, migration v11, full offline suite (204 tests, 3 opt-in skips), and unsigned Debug Mac build passed. |
-| [10](PROMPTS.md#phase-10) | Multi-step investigations | Planned | — |
+| [10](PROMPTS.md#phase-10) | Multi-step investigations | Verified | Bounded coordinator, one-off detection, date-limited custom reads, step approvals, stop and continue, evidence panel, migration v12, 22 new tests (1 opt-in), full offline suite, unsigned Debug Mac build and a live 9B check passed. |
 | [11](PROMPTS.md#phase-11) | Interactive charts and reports | Planned | — |
 | [12](PROMPTS.md#phase-12) | Goals and scenario planning | Planned | — |
 | [13](PROMPTS.md#phase-13) | Transaction intelligence and reviews | Planned | — |
@@ -218,3 +218,41 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - **Tests** — `Tests/CategoryReviewTests.swift` covers which rows are listed, invalid and hostile names, unsure answers, stale lists, undo, batches and a missing model. The full suite ran 210 tests in four parallel groups with 4 opt-in skips and no failures. The unsigned Debug Mac build and secret scan passed. The screen was rendered with fictional data in light and dark.
 - **Live 9B check with fictional merchants** — 16 of 17 were right in about 8 seconds. The miss was a payment to a person ticked as a transfer, which now starts unticked.
 - Not checked: the running app, real merchant names, and large ledgers. Suggestions are kept only until Shepherd quits. Next eligible prompt is still [10](PROMPTS.md#phase-10).
+
+### 2026-12-21 · Phase 10 · Verified on branch phase-8 (uncommitted, on top of f1440b8)
+
+- **Behaviour** — “Why did my spending go up?” and similar questions now run an investigation instead of one comparison. Shepherd compares the periods, then breaks the largest changes down by merchant and looks for one-off purchases. The answer is written by the app from calculated figures. Example: “Most of the increase came from Home, up $900.00, all at Sofa World.” It also states what spending would have been without the one-off. If the question's direction is wrong, it says so. Unsettled transfers and uncategorized money are named as gaps.
+- **Coordinator** — `Sources/AI/Investigation.swift`. Shepherd plans the first reads itself: the comparison, up to three categories covering 70% of the change, and the one-off check. In Balanced and Deep Analysis the model may then ask for one more read at a time, as JSON. The executor validates every request:
+  - It refuses malformed arguments, repeats (compared by the dates and filters actually read), dates outside the compared periods plus three months, unfiltered transaction lists, and SQL on category or merchant questions.
+  - Two misses in a row end the model's turn.
+  - Keys the model adds, such as reasoning, are dropped and never stored or shown.
+  - A model comment that guesses a cause (“because”, “probably”) is dropped.
+- **One-offs** — new typed tool `one_offs` in `FinancialTools.swift`. A purchase counts when it is at least a fifth of the change and 5% of that period's spending, and either it is the only purchase at that merchant in the year before or it is three times any other purchase there. Refunds reduce it. With under four weeks of earlier history it reports that it can't tell.
+- **Limits** — reads per answer default to 3, 8 and 16 by mode, editable as **Reads per answer** in model settings. The model's timeout now covers the whole investigation. Prompts are capped by the context setting. Stored rows are capped at 300 per answer, and unfiltered lists at 10.
+- **Custom reads** — `LedgerAccess.investigation(LedgerWindow)` puts the model's SQL behind narrowed versions of `transactions`, `accounts` (no balance) and `categories`, limited to the investigation's days and accounts. The prefix is built from numbers and UUIDs only. Naming `main` is refused, and reading holdings asks for approval. Rows are capped at 50 and 16 KiB.
+- **Approvals** — a request for balances or investments pauses the investigation with its findings shown and an **Allow once / Not now** card (`ReviewRequest.Trigger.step`, `ReviewScope.area`). Approval covers that one area for one continuation and is never saved. Declining keeps the answer and ends the investigation. Full-review questions still ask first, as in phase 08.
+- **Stop and continue** — each finished step is reported to the session. **Stop** keeps verified steps as a saved answer. If nothing had finished, it puts the question back as before. **Continue** appears after a stop, the read limit, a timeout or an unreachable model. It updates the same turn with a fresh limit and skips finished reads. Continue is refused when the ledger changed (the turn shows the usual stale notice). A resumed run from another revision or day starts over and says so. A ledger change during a run stops it.
+- **Evidence panel** — **Calculated by Shepherd** on an investigation lists each step with its calculation, figures, source transactions, any SQL, which steps the model asked for, unchecked steps and assumptions.
+- **Schema** — migration `v12_investigations` adds `analyst_turns.investigation_json`. Older chats load unchanged. Back up before downgrading.
+- **Tests** — `Tests/InvestigationsPhase10Tests.swift` (22 tests, one opt-in) covers:
+  - the fictional spike: category, merchant and one-off
+  - wrong premises, follow-ups and clarification
+  - model steps, and that its reasoning isn't kept
+  - malformed and repeated calls, and out-of-scope dates and lists
+  - database-enforced SQL limits
+  - step approval and denial
+  - read limit, Continue without duplicate reads or turns, and relaunch
+  - stale and changed ledgers, timeout, an unreachable model, and Stop with a late reply
+  - the v11 to v12 upgrade, and screens in light, dark and narrow
+
+  The full suite ran 232 tests in three parallel groups with 5 opt-in skips and no failures. Earlier tests passed unchanged. The unsigned Debug Mac build, `git diff --check` and the secret scan passed. With fictional data, the live `qwen3.5:9b` check answered both why-questions in 2–6 seconds, and the model added no steps.
+- **Decisions** — investigations start only from spending questions. Income, net worth and portfolio “why” questions keep their single answers. The model never writes the answer's figures, only an optional checked comment. A one-off is a rule, not a judgement, so a yearly bill can be flagged, and the assumptions say so.
+- **Gaps** — not checked: the signed running app, keyboard use and VoiceOver. Custom-read results appear in the evidence panel but aren't used in the answer text, because they can't be checked against the dashboard's rules. The analysis panel is inline, not a side panel.
+- **Manual check** — with a month that has one large unusual purchase, ask “Why did my spending go up last month?”. Open **Calculated by Shepherd** and expand each step. Set **Reads per answer** to 2, ask again, then choose **Continue**. Ask again and press **Stop** while it shows “Deciding what to check next”. Next eligible prompt is [11](PROMPTS.md#phase-11).
+
+### 2026-12-21 · Phase 10 follow-up · Which month cost the most
+
+- The user asked “What month had the highest spending this year” and got the year's total instead. The router treated “month” as filler and answered a different question. The answer also led with a negative total caused by pay filed under Groceries.
+- `spending` now has `group_by: month`. Questions such as “which month”, “each month”, “per month” and “monthly” rank every calendar month in the period, for spending or income. The default period is the past 12 months. The answer names the highest and lowest month, and the chart shows the months in calendar order.
+- Months with nothing posted aren't ranked, and the answer says which ones were left out. If pay filed as spending distorts a month, the answer says the ranking may be wrong, names the month, and the chart is hidden.
+- `testWhichMonthQuestionsRankEachMonth` covers routing, totals, empty months, order and the misfiled-pay warning. The full suite ran 233 tests in three parallel groups with 5 opt-in skips and no failures. The unsigned Debug Mac build passed.

@@ -8,10 +8,11 @@ struct ReviewRequestView: View {
     let approve: () -> Void
     let overview: () -> Void
     let cancel: () -> Void
+    private var isStep: Bool { request.trigger == .step }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Allow a full review?").font(.title3.weight(.semibold))
+            Text(isStep ? "Also read your \(request.scope.area?.label ?? "other records")?" : "Allow a full review?").font(.title3.weight(.semibold))
             Text(request.reason).fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .topLeading, horizontalSpacing: 14, verticalSpacing: 7) {
                 row("Reads", "Your " + request.scope.reads.formatted(.list(type: .and)))
@@ -20,7 +21,8 @@ struct ReviewRequestView: View {
                     row("Dates", "\(start.isoString) to \(end.isoString)")
                 }
             }
-            Text("Approval covers this question once and ends when the answer is ready. Your data stays on this Mac.")
+            Text(isStep ? "Approval covers this one next step and ends when it’s done. Saying no keeps the answer above. Your data stays on this Mac."
+                 : "Approval covers this question once and ends when the answer is ready. Your data stays on this Mac.")
                 .font(.callout)
                 .foregroundStyle(ShepherdPalette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -33,9 +35,14 @@ struct ReviewRequestView: View {
     }
 
     @ViewBuilder private var buttons: some View {
-        Button("Conduct full review", action: approve).buttonStyle(ShepherdActionStyle()).disabled(needsModel)
-        Button("Use current overview", action: overview).disabled(needsModel)
-        Button("Cancel", role: .cancel, action: cancel)
+        if isStep {
+            Button("Allow once", action: approve).buttonStyle(ShepherdActionStyle()).disabled(needsModel)
+            Button("Not now", role: .cancel, action: cancel)
+        } else {
+            Button("Conduct full review", action: approve).buttonStyle(ShepherdActionStyle()).disabled(needsModel)
+            Button("Use current overview", action: overview).disabled(needsModel)
+            Button("Cancel", role: .cancel, action: cancel)
+        }
     }
 
     private func row(_ title: String, _ value: String) -> some View {
@@ -71,7 +78,7 @@ struct ToolEvidenceView: View {
         for item in evidence {
             guard let message = warning(item) else { continue }
             if tools[message] == nil { messages.append(message) }
-            tools[message, default: []].append(item.tool.title)
+            if tools[message]?.contains(item.tool.title) != true { tools[message, default: []].append(item.tool.title) }
         }
         guard !messages.isEmpty else { return nil }
         return messages.map { "\(tools[$0, default: []].formatted(.list(type: .and))): \($0)" }.joined(separator: "\n")
@@ -152,6 +159,85 @@ struct ToolRowsView: View {
             .font(.callout)
             .textSelection(.enabled)
             .padding(.bottom, 6)
+        }
+    }
+}
+
+/// Every step of an investigation, in order, with what it read. Written by the app, never by the model.
+struct InvestigationEvidenceView: View {
+    let investigation: Investigation
+    let evidence: [ToolEvidence]
+    var elapsed: Int?
+
+    private var summary: String {
+        let reads = investigation.steps.count
+        var parts = ["\(reads) \(reads == 1 ? "read" : "reads") of up to \(investigation.budget)"]
+        if let elapsed { parts.append("\((Double(elapsed) / 1000).formatted(.number.precision(.fractionLength(1)))) s") }
+        parts.append("as of \(investigation.asOf)")
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(summary).foregroundStyle(ShepherdPalette.secondary)
+            ForEach(investigation.steps.indices, id: \.self) { index in
+                let step = investigation.steps[index]
+                DisclosureGroup {
+                    stepDetails(step).padding(.top, 8)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("\(index + 1).").monospacedDigit().foregroundStyle(ShepherdPalette.secondary)
+                        Text(step.title)
+                        if step.chosenByModel {
+                            Text("asked for by the model").font(.caption).foregroundStyle(ShepherdPalette.secondary)
+                        }
+                    }
+                }
+            }
+            if !investigation.remaining.isEmpty {
+                Label("Not checked yet: \(investigation.remaining.formatted(.list(type: .and)))", systemImage: "circle.dashed")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            DisclosureGroup("Assumptions") {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(investigation.assumptions, id: \.self) { Text("• \($0)").fixedSize(horizontal: false, vertical: true) }
+                }
+                .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    @ViewBuilder private func stepDetails(_ step: Investigation.Step) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let index = step.evidenceIndex, evidence.indices.contains(index) {
+                Text(evidence[index].headline).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+                ToolEvidenceDetails(item: evidence[index])
+            }
+            if let sql = step.sql {
+                Label("Custom read, limited to this question’s dates and accounts. Its rules can differ from the dashboard.", systemImage: "info.circle")
+                    .foregroundStyle(ShepherdPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(sql).font(.system(.callout, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !step.rows.isEmpty {
+                DisclosureGroup(step.truncated ? "Source transactions (\(step.rows.count), shortened)" : "Source transactions (\(step.rows.count))") {
+                    Group {
+                        if step.sql == nil { ToolRowsView(rows: step.rows) }
+                        else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(step.rows.indices, id: \.self) { row in
+                                    Text(step.rows[row].keys.sorted().map { "\($0): \(step.rows[row][$0] ?? "")" }.joined(separator: ", "))
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+            } else if step.sql != nil {
+                Text("No rows matched.").foregroundStyle(ShepherdPalette.secondary)
+            }
         }
     }
 }

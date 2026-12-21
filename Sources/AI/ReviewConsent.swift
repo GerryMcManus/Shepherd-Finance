@@ -9,20 +9,28 @@ struct ReviewScope: Equatable, Sendable {
     var hasInvestments: Bool
     var start: LedgerDay?
     var end: LedgerDay?
+    /// Set when only one more area is needed, instead of the whole picture.
+    var area: LedgerArea?
 
-    init(snapshot: FinancialLedgerSnapshot, now: Date, policy: FinancialCalculationPolicy) {
+    init(snapshot: FinancialLedgerSnapshot, now: Date, policy: FinancialCalculationPolicy, area: LedgerArea? = nil) {
         let today = LedgerDay(from: now, in: policy.calendar)
-        let accounts = snapshot.accounts.filter { snapshot.isAccountActive($0, on: today) }
+        let accounts = snapshot.accounts.filter { account in
+            snapshot.isAccountActive(account, on: today)
+                && (area != .investments || account.kind == .brokerage || account.kind == .retirement)
+        }
+        self.area = area
         accountIDs = Set(accounts.map(\.id))
         accountNames = accounts.map(\.name).sorted()
         hasLiabilities = accounts.contains { $0.kind == .creditCard || $0.kind == .loan }
         hasInvestments = accounts.contains { $0.kind == .brokerage || $0.kind == .retirement }
+        guard area == nil else { return }
         let period = LedgerCalendar.resolveScope(.trailing12Months, asOf: now, calendar: policy.calendar)
         start = period.startDay
         end = period.endDay
     }
 
     var reads: [String] {
+        if let area { return [area.label] }
         var items = ["balances", "income and spending by category", "essential spending and cash"]
         if hasLiabilities { items.insert("cards and loans", at: 1) }
         if hasInvestments { items.append("investments") }
@@ -48,6 +56,8 @@ struct ReviewRequest: Equatable, Sendable, Identifiable {
         case question
         /// A custom query reached past what an ordinary question may read.
         case query
+        /// An investigation needs one more area. The findings so far are already shown.
+        case step
     }
     static let lifetime: TimeInterval = 600
 
@@ -56,6 +66,8 @@ struct ReviewRequest: Equatable, Sendable, Identifiable {
     var reason: String
     var trigger: Trigger
     var scope: ReviewScope
+    /// The read an investigation stopped at.
+    var step: FinancialToolRequest?
     var createdAt: Date
     var expiresAt: Date { createdAt.addingTimeInterval(Self.lifetime) }
 }

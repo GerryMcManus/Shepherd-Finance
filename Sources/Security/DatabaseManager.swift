@@ -261,6 +261,9 @@ actor DatabaseManager {
             }
         }
         migrator.registerMigration("v11_memory_proposals", migrate: Self.createProposalTables)
+        migrator.registerMigration("v12_investigations") { db in
+            try db.execute(sql: "ALTER TABLE analyst_turns ADD COLUMN investigation_json BLOB")
+        }
         try migrator.migrate(db)
         let ro = try LedgerReader(path: path, key: key)
         writer = db; reader = ro
@@ -758,7 +761,8 @@ extension DatabaseManager: ConversationStore {
                     evidence: (row["evidence_json"] as Data?).flatMap { try? decoder.decode([ToolEvidence].self, from: $0) } ?? [],
                     proposalID: (row["proposal_id"] as String?).flatMap(UUID.init(uuidString:)),
                     memoryID: (row["memory_id"] as String?).flatMap(UUID.init(uuidString:)),
-                    memoryRevision: row["memory_revision"]
+                    memoryRevision: row["memory_revision"],
+                    investigation: (row["investigation_json"] as Data?).flatMap { try? decoder.decode(Investigation.self, from: $0) }
                 )
             }
         }
@@ -791,6 +795,7 @@ extension DatabaseManager: ConversationStore {
         let encoder = JSONEncoder()
         let rowsData = try encoder.encode(turn.rows)
         let evidenceData = turn.evidence.isEmpty ? nil : try encoder.encode(turn.evidence)
+        let investigationData = try turn.investigation.map { try encoder.encode($0) }
         let scopeJSON = try turn.scope.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
         try await writer.write { db in
             let threadExists = try Bool.fetchOne(db, sql: """
@@ -803,9 +808,9 @@ extension DatabaseManager: ConversationStore {
                     id, thread_id, sequence, question, answer, status, model, mode,
                     sql, rows_json, truncated, resolved_scope_json, ledger_revision,
                     elapsed_ms, created_at, updated_at, evidence_json,
-                    proposal_id, memory_id, memory_revision
+                    proposal_id, memory_id, memory_revision, investigation_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     question = excluded.question,
                     answer = excluded.answer,
@@ -822,6 +827,7 @@ extension DatabaseManager: ConversationStore {
                     proposal_id = excluded.proposal_id,
                     memory_id = excluded.memory_id,
                     memory_revision = excluded.memory_revision,
+                    investigation_json = excluded.investigation_json,
                     updated_at = excluded.updated_at
                 """, arguments: [
                     turn.id.uuidString,
@@ -843,7 +849,8 @@ extension DatabaseManager: ConversationStore {
                     evidenceData,
                     turn.proposalID?.uuidString,
                     turn.memoryID?.uuidString,
-                    turn.memoryRevision
+                    turn.memoryRevision,
+                    investigationData
                 ])
 
             try db.execute(sql: """
