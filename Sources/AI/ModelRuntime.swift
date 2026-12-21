@@ -101,6 +101,8 @@ enum AnalystProgress: Equatable, Sendable {
     case summarizing
     case calculating
     case reviewing(Int, Int)
+    /// The app's own result, ready before the model's optional comment has been checked.
+    case calculated(String)
 
     var label: String {
         switch self {
@@ -108,7 +110,7 @@ enum AnalystProgress: Equatable, Sendable {
         case .repairingQuery: "Correcting the request"
         case .readingLedger: "Reading the ledger"
         case .summarizing: "Checking the wording against the results"
-        case .calculating: "Calculating from your ledger"
+        case .calculating, .calculated: "Calculating from your ledger"
         case .reviewing(let step, let total): "Reviewing, step \(step) of \(total)"
         }
     }

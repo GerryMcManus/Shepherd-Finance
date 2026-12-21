@@ -231,6 +231,106 @@ final class VerifiedToolsPhase08Tests: XCTestCase {
         XCTAssertEqual(figure(turn, "Spending, net of refunds"), 1_450)
     }
 
+    // MARK: Live chat
+
+    @MainActor
+    private func waitForResult(_ session: AnalystSession) async {
+        for _ in 0..<200 where session.liveResult == nil { try? await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    @MainActor
+    func testQuestionAndCalculatedResultShowBeforeTheCommentIsChecked() async {
+        let session = await makeSession(ToolModel([#"{"observation":"You spent $9,999.00."}"#], delay: .milliseconds(400)))
+        session.question = "How much did I spend last month?"
+        session.beginAsk(clearDraftOnSuccess: true)
+        await waitForResult(session)
+        XCTAssertTrue(session.working)
+        XCTAssertEqual(session.liveQuestion, "How much did I spend last month?")
+        XCTAssertEqual(session.liveResult?.hasPrefix("You spent $1,450.00"), true)
+        XCTAssertFalse(session.liveSteps.isEmpty)
+        XCTAssertTrue(session.turns.isEmpty)
+        XCTAssertTrue(session.question.isEmpty)
+
+        session.question = "A draft typed while waiting"
+        for _ in 0..<300 where session.working { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.turns.count, 1)
+        XCTAssertEqual(session.turns.first?.answer.contains("9,999"), false)
+        XCTAssertEqual(session.question, "A draft typed while waiting")
+        XCTAssertNil(session.liveQuestion)
+        XCTAssertNil(session.liveResult)
+    }
+
+    @MainActor
+    func testStoppingReturnsTheSentQuestionWithoutReplacingANewDraft() async {
+        for draft in ["", "Something else"] {
+            let session = await makeSession(ToolModel(delay: .milliseconds(400)))
+            session.question = "How much did I spend last month?"
+            session.beginAsk(clearDraftOnSuccess: true)
+            await waitForResult(session)
+            session.question = draft
+            session.stop()
+            XCTAssertEqual(session.question, draft.isEmpty ? "How much did I spend last month?" : draft)
+            XCTAssertNil(session.liveQuestion)
+            XCTAssertNil(session.liveResult)
+            XCTAssertTrue(session.turns.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testReturningToTheScreenKeepsAFirstAnswerRunning() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let db = DatabaseManager(directory: directory)
+        try await db.open(key: Data(repeating: 71, count: 32))
+        let session = await makeSession(ToolModel(delay: .milliseconds(400)), store: db)
+        session.question = "How much did I spend last month?"
+        session.beginAsk(clearDraftOnSuccess: true)
+        await waitForResult(session)
+        await session.loadConversations()
+        XCTAssertTrue(session.working)
+        for _ in 0..<300 where session.working { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.turns.count, 1)
+        XCTAssertEqual(session.threads.count, 1)
+    }
+
+    @MainActor
+    func testARefusedRequestDoesNotBlockTheNextOne() async {
+        let session = await makeSession(ToolModel())
+        session.beginAsk(clearDraftOnSuccess: true) // Nothing to send.
+        try? await Task.sleep(for: .milliseconds(50))
+        session.question = "How much did I spend last month?"
+        session.beginAsk(clearDraftOnSuccess: true)
+        for _ in 0..<200 where session.turns.isEmpty { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(session.turns.count, 1)
+    }
+
+    @MainActor
+    func testAnswerChartsUseOnlyFiguresThatFitTheQuestion() async throws {
+        let session = await makeSession(ToolModel())
+        let spent = await ask(session, "How much did I spend last month?")
+        let spending = try XCTUnwrap(AnswerChart(turn: spent))
+        XCTAssertEqual(spending.bars.map(\.label), ["Rent", "Groceries"])
+        XCTAssertEqual(spending.bars.map(\.value), [1_200, 250])
+        let income = await ask(session, "What was my income last month?")
+        XCTAssertEqual(income.evidence.first?.tool, .spending)
+        XCTAssertNil(AnswerChart(turn: income))
+
+        let runner = FinancialToolRunner(read: LedgerSnapshotRead(snapshot: Fixture().snapshot, revision: 1), policy: Fixture.policy, now: Fixture.today)
+        let comparison = runner.run(FinancialToolRequest(tool: .compareSpending, period: .previousMonth, baseline: .month(year: 2026, month: 10))).evidence
+        XCTAssertEqual(AnswerChart(evidence: comparison)?.bars.map(\.value), [1_450, 1_400])
+        XCTAssertEqual(AnswerChart(evidence: comparison)?.bars.map(\.isMuted), [false, true])
+        let balances = runner.run(FinancialToolRequest(tool: .balances)).evidence
+        XCTAssertEqual(AnswerChart(evidence: balances)?.bars.first { $0.isMuted }?.label, "Demo Card (owed)")
+
+        let row = try XCTUnwrap(balances.figures.firstIndex(where: \.isDetail))
+        var negative = balances
+        negative.figures[row].value = -1
+        XCTAssertNil(AnswerChart(evidence: negative))
+        var mixed = balances
+        mixed.figures[row].unit = .money("EUR")
+        XCTAssertNil(AnswerChart(evidence: mixed))
+    }
+
     // MARK: Numbers are checked before display
 
     @MainActor

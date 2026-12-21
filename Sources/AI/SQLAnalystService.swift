@@ -134,6 +134,7 @@ actor SQLAnalystService {
         scope.lastTool = request
         if request.category != nil { scope.category = request.category }
         if request.merchant != nil { scope.merchant = request.merchant }
+        await progress?(.calculated(result.evidence.headline))
         let comment = result.evidence.figures.count > 1
             ? await observation(question: question, evidence: [result.evidence], progress: progress) : nil
         return AnalystTurnOutput(

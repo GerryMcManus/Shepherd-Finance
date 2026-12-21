@@ -176,3 +176,12 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - The category window now suggests **Income** for deposits, warns when a deposit will count as a refund, and offers similar rows filed the same way, not only unreviewed ones.
 - `MisfiledDeposits` in `SpendingAnalysis.swift` flags deposits that read like pay, or the largest refund when refunds exceed purchases. Ask Shepherd and the dashboard show the same message, and the dashboard links to the rows. Totals still follow the category the user chose.
 - `Tests/MisfiledIncomeTests.swift` covers this. The full suite ran 173 tests in two parallel groups with 2 opt-in skips and no failures. The unsigned Debug Mac build passed. The category window was rendered with fictional data. Not checked: the running app.
+
+### 2026-12-21 · Phase 08 follow-up · Chat layout
+
+- At the user's request, Ask Shepherd now reads like a modern chat. The composer stays at the bottom, questions appear as soon as they are sent, and answers show as plain text beside the Shepherd head. Model, mode and runtime settings moved into a menu and a popover.
+- While the model works, the thread shows app-written steps and Shepherd’s calculated result. The model’s comment still appears only after `AnswerVerifier` accepts it, so there is no word-by-word streaming.
+- `AnswerChart` draws bars from calculated figures for spending, comparisons, balances, runway and holdings. It draws nothing for mixed currencies, negative values, or questions about income or savings.
+- Return sends and Shift-Return adds a line. Stop puts the question back unless a new draft was started. Suggested questions are sent on click.
+- Fixed: a request refused before it started blocked later questions, and returning to the screen during a new chat’s first answer cancelled it.
+- New tests are in `Tests/VerifiedToolsPhase08Tests.swift`. The full suite ran in three parallel groups with 2 opt-in skips and no failures, and the unsigned Debug Mac build passed. Welcome, answer, review, in-progress and failed views were rendered with fictional data, including dark and narrow. Not checked: the running app with a live model, and VoiceOver.

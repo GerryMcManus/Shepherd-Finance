@@ -23,6 +23,14 @@ final class AnalystSession {
     private(set) var turnMode: AnalystMode = .balanced
     private(set) var refreshing = false
     private(set) var progress: AnalystProgress?
+    /// The question being answered, shown in the thread before its turn is saved.
+    private(set) var liveQuestion: String?
+    /// The saved turn being answered again, if this is a retry or an approved review.
+    private(set) var liveTurnID: UUID?
+    private(set) var liveSteps: [AnalystProgress] = []
+    /// Shepherd's calculated result, shown while the model's comment is still being checked.
+    private(set) var liveResult: String?
+    private var submittedDraft: String?
     private(set) var runtimeStatus: ModelRuntimeStatus = .unavailable
     private(set) var capabilities: ModelCapabilities = .unavailable
     private(set) var elapsed: Duration?
@@ -75,8 +83,10 @@ final class AnalystSession {
         return threads.first { $0.id == activeThreadID }
     }
 
+    var isCheckingModels: Bool { refreshing || !discovered }
+
     var modelNotice: String? {
-        if refreshing || !discovered { return "Checking local models…" }
+        if isCheckingModels { return "Checking local models…" }
         if let discoveryError { return discoveryError }
         if models.isEmpty { return "No local models found. Install a model in Ollama, then refresh models." }
         if !models.contains(selectedModel) { return ModelError.unavailable(selectedModel).localizedDescription }
@@ -254,7 +264,8 @@ final class AnalystSession {
         } else {
             threads = filteredInMemoryThreads(matching: searchQuery)
         }
-        if let currentID = activeThreadID,
+        // A new thread isn't saved until its first answer, so don't mistake it for a deleted one.
+        if let currentID = activeThreadID, !working,
            searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !threads.contains(where: { $0.id == currentID }) {
             newThread()
@@ -312,9 +323,18 @@ final class AnalystSession {
         !working && modelNotice == nil && !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// `clearDraftOnSuccess` empties the composer when the question is sent. Stopping puts the question back.
     func beginAsk(clearDraftOnSuccess: Bool = false) {
         guard activeTask == nil else { return }
-        activeTask = Task { [weak self] in await self?.ask(clearDraftOnSuccess: clearDraftOnSuccess) }
+        activeTask = Task { [weak self] in
+            await self?.ask(clearDraftOnSuccess: clearDraftOnSuccess)
+            self?.releaseFinishedTask()
+        }
+    }
+
+    /// A request refused before it started has no cleanup of its own, and must not block the next one.
+    private func releaseFinishedTask() {
+        if !Task.isCancelled, !working { activeTask = nil }
     }
 
     func ask(clearDraftOnSuccess: Bool = false) async {
@@ -330,7 +350,10 @@ final class AnalystSession {
 
     func beginRetryTurn(_ turnID: UUID) {
         guard activeTask == nil, !working, modelNotice == nil else { return }
-        activeTask = Task { [weak self] in await self?.retryTurn(turnID) }
+        activeTask = Task { [weak self] in
+            await self?.retryTurn(turnID)
+            self?.releaseFinishedTask()
+        }
     }
 
     func retryTurn(_ turnID: UUID) async {
@@ -381,6 +404,7 @@ final class AnalystSession {
         activeTask = Task { [weak self] in
             guard let self else { return }
             await action(self)
+            releaseFinishedTask()
         }
     }
 
@@ -411,6 +435,12 @@ final class AnalystSession {
         activeRequest = request
         turnModel = selectedModel
         turnMode = mode
+        liveQuestion = questionText
+        liveTurnID = retryTurnID
+        liveSteps = []
+        liveResult = nil
+        submittedDraft = clearDraftOnSuccess ? question : nil
+        if clearDraftOnSuccess { question = "" }
         let requestSettings = settings
 
         let createdNewThread: Bool
@@ -463,6 +493,7 @@ final class AnalystSession {
                 progress = nil
                 activeRequest = nil
                 activeTask = nil
+                endLiveTurn()
                 scheduleIdleUnload(model: turnModel, after: requestSettings.idleUnloadSeconds)
             }
         }
@@ -540,6 +571,7 @@ final class AnalystSession {
                 updatedTurn = freshTurn
             }
 
+            endLiveTurn()
             pendingReview = output.reviewRequest.map { (updatedTurn.id, $0) }
 
             // Retrying an older turn must not replace the scope of the latest one.
@@ -553,10 +585,10 @@ final class AnalystSession {
             rows = updatedTurn.rows
             answer = updatedTurn.answer
             failed = false
-            if clearDraftOnSuccess { question = "" }
             await refreshRuntimeStatus()
         } catch is CancellationError {
             guard activeRequest == request else { return }
+            restoreDraft()
             restorePreviousPresentation(activeThreadID: targetThread.id)
         } catch {
             guard activeRequest == request,
@@ -602,6 +634,7 @@ final class AnalystSession {
                 turns.append(created)
                 failedTurn = created
             }
+            endLiveTurn()
             try? await persistTurn(failedTurn, thread: targetThread, scope: targetThread.scope, updatedAt: now)
             failed = true
             sql = ""
@@ -653,6 +686,8 @@ final class AnalystSession {
         startedAt = nil
         progress = nil
         elapsed = nil
+        restoreDraft()
+        endLiveTurn()
         restorePreviousPresentation(activeThreadID: currentID)
         // The request token above also rejects a provider that ignores cancellation.
         _ = request
@@ -660,7 +695,24 @@ final class AnalystSession {
 
     private func record(progress: AnalystProgress, for request: UUID) {
         guard activeRequest == request else { return }
+        if case .calculated(let result) = progress { liveResult = result; return }
         self.progress = progress
+        if case .reviewing = progress, case .reviewing? = liveSteps.last { liveSteps.removeLast() }
+        if liveSteps.last != progress { liveSteps.append(progress) }
+    }
+
+    private func endLiveTurn() {
+        liveQuestion = nil
+        liveTurnID = nil
+        liveSteps = []
+        liveResult = nil
+        submittedDraft = nil
+    }
+
+    /// Puts a stopped question back unless the user has already started another one.
+    private func restoreDraft() {
+        if let submittedDraft, question.isEmpty { question = submittedDraft }
+        submittedDraft = nil
     }
 
     private func restorePreviousPresentation(activeThreadID currentID: UUID?) {
@@ -698,7 +750,11 @@ struct AnalystChatView: View {
     @State private var renamingThread: ConversationThread?
     @State private var renameDraft = ""
     @State private var showThreadsSheet = false
+    @State private var showSettings = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let liveID = "live-turn"
+    private static let columnWidth: CGFloat = 740
 
     private let examples = [
         "How much did I spend this month?",
@@ -716,7 +772,7 @@ struct AnalystChatView: View {
                         .frame(width: 235)
                     Divider()
                 }
-                mainThreadPane(isNarrow: isNarrow)
+                threadPane(isNarrow: isNarrow)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .sheet(isPresented: $showThreadsSheet) {
@@ -753,112 +809,325 @@ struct AnalystChatView: View {
             .frame(width: 340)
         }
         .task {
+            typing = true
             await session.loadConversations()
             await session.refreshModels()
         }
     }
 
-    private func mainThreadPane(isNarrow: Bool) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                threadToolbar(isNarrow: isNarrow)
-                    .padding(.bottom, 16)
-                header
-                composer
-                if !session.turns.isEmpty {
-                    turnsList.padding(.top, 20)
-                } else if !session.answer.isEmpty {
-                    legacySingleResult.padding(.top, 20)
-                } else if !session.working {
-                    suggestions.padding(.top, 28)
+    // MARK: Thread
+
+    private var isEmpty: Bool { session.turns.isEmpty && session.liveQuestion == nil }
+
+    private func threadPane(isNarrow: Bool) -> some View {
+        let gutter: CGFloat = isNarrow ? 20 : 32
+        return VStack(spacing: 0) {
+            threadToolbar(isNarrow: isNarrow)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            if isEmpty {
+                ScrollView {
+                    welcome
+                        .frame(maxWidth: Self.columnWidth)
+                        .padding(.horizontal, gutter)
+                        .padding(.vertical, 24)
+                        .frame(maxWidth: .infinity)
                 }
+                .defaultScrollAnchor(.center)
+            } else {
+                messages(gutter: gutter)
             }
-            .frame(maxWidth: 740)
-            .padding(.horizontal, isNarrow ? 20 : 32)
-            .padding(.vertical, 28)
-            .frame(maxWidth: .infinity)
+            VStack(spacing: 8) {
+                notices
+                composer
+                Text("Answers use only what is recorded in Shepherd. Conversations stay encrypted on this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(ShepherdPalette.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: Self.columnWidth)
+            .padding(.horizontal, gutter)
+            .padding(.top, 8)
+            .padding(.bottom, 14)
+        }
+    }
+
+    private func messages(gutter: CGFloat) -> some View {
+        ScrollViewReader { scroller in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 30) {
+                    ForEach(session.turns) { turn in
+                        Group {
+                            if session.liveTurnID == turn.id {
+                                liveTurn(turn.question)
+                            } else {
+                                savedTurn(turn)
+                            }
+                        }
+                        .id(turn.id)
+                    }
+                    if let question = session.liveQuestion, session.liveTurnID == nil {
+                        liveTurn(question).id(Self.liveID)
+                    }
+                }
+                .frame(maxWidth: Self.columnWidth)
+                .padding(.horizontal, gutter)
+                .padding(.vertical, 20)
+                .frame(maxWidth: .infinity)
+            }
+            // The newest question goes to the top, so a long answer starts where reading starts.
+            .onChange(of: session.turns.last?.id, initial: true) { _, id in
+                if let id, session.liveQuestion == nil { scroll(scroller, to: id, animated: false) }
+            }
+            .onChange(of: LiveState(session), initial: true) { _, live in
+                if live.asking { scroll(scroller, to: Self.liveID, animated: true) }
+            }
+        }
+    }
+
+    private struct LiveState: Equatable {
+        let asking: Bool
+        let steps: Int
+        let hasResult: Bool
+
+        @MainActor init(_ session: AnalystSession) {
+            asking = session.liveQuestion != nil && session.liveTurnID == nil
+            steps = session.liveSteps.count
+            hasResult = session.liveResult != nil
+        }
+    }
+
+    private func scroll(_ scroller: ScrollViewProxy, to id: some Hashable & Sendable, animated: Bool) {
+        // Wait for the new row to be laid out.
+        Task { @MainActor in
+            if animated, !reduceMotion {
+                withAnimation(.easeOut(duration: 0.25)) { scroller.scrollTo(id, anchor: .top) }
+            } else {
+                scroller.scrollTo(id, anchor: .top)
+            }
+        }
+    }
+
+    private func savedTurn(_ turn: ConversationTurn) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            QuestionBubble(text: turn.question)
+            ReplyRow {
+                AnswerView(
+                    turn: turn,
+                    isStale: session.isTurnStale(turn),
+                    canRetry: !session.working && session.modelNotice == nil,
+                    retry: { session.beginRetryTurn(turn.id) }
+                ) { reviewRequest(turn) }
+            }
+        }
+    }
+
+    private func liveTurn(_ question: String) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            QuestionBubble(text: question)
+            ReplyRow {
+                LiveAnswerView(steps: session.liveSteps, result: session.liveResult, start: session.startedAt)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reviewRequest(_ turn: ConversationTurn) -> some View {
+        if let pending = session.pendingReview, pending.turnID == turn.id {
+            ReviewRequestView(
+                request: pending.request,
+                disabled: !session.canDecideReview(for: turn),
+                needsModel: session.modelNotice != nil,
+                approve: { session.beginReviewAction { await $0.approveReview() } },
+                overview: { session.beginReviewAction { await $0.useOverviewInstead() } },
+                cancel: { session.beginReviewAction { await $0.cancelReview() } }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .shepherdPanel()
+        } else {
+            Text("This question needed a full review, and that request has ended. Choose Retry to be asked again.")
+                .textSelection(.enabled)
         }
     }
 
     private func threadToolbar(isNarrow: Bool) -> some View {
         HStack(spacing: 10) {
-            Button {
-                if isNarrow {
-                    showThreadsSheet = true
-                } else {
-                    session.showThreadSidebar.toggle()
-                }
-            } label: {
-                Label(
-                    isNarrow ? "Conversations" : (session.showThreadSidebar ? "Hide conversations" : "Conversations"),
-                    systemImage: "sidebar.left"
-                )
+            Button("Toggle conversations list", systemImage: "sidebar.left") {
+                if isNarrow { showThreadsSheet = true } else { session.showThreadSidebar.toggle() }
             }
-            .accessibilityLabel("Toggle conversations list")
-
+            .help("Show or hide conversations")
             if let thread = session.activeThread {
                 Text(thread.title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(ShepherdPalette.secondary)
+                    .font(.headline)
                     .lineLimit(1)
-                Button("Rename", systemImage: "pencil") {
+                Button("Rename conversation", systemImage: "pencil") {
                     renameDraft = thread.title
                     renamingThread = thread
                 }
-                .labelStyle(.iconOnly)
                 .help("Rename conversation")
             }
-
             Spacer()
-
-            if let lastTurn = session.turns.last {
-                Button("Retry", systemImage: "arrow.clockwise") {
-                    session.beginRetryTurn(lastTurn.id)
-                }
-                .disabled(session.working || session.modelNotice != nil)
-            }
-
-            Button("New chat", systemImage: "square.and.pencil") {
-                session.newThread()
-                typing = true
-            }
-            .disabled(session.working)
+            Button("New chat", systemImage: "square.and.pencil") { startNewChat() }
+                .labelStyle(.titleAndIcon)
+                .disabled(session.working)
+                .keyboardShortcut("n", modifiers: [.command, .shift])
         }
-        .font(.subheadline)
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .frame(minHeight: 28)
     }
 
-    private var header: some View {
-        HStack(alignment: .bottom, spacing: 16) {
-            VStack(alignment: .leading, spacing: 9) {
-                Text("Ask Shepherd")
-                    .font(.system(size: 32, weight: .semibold, design: .serif))
-                    .accessibilityAddTraits(.isHeader)
-                Text("Ask about your spending, balances or investments. Shepherd does the math, and conversations stay encrypted on this Mac.")
-                    .foregroundStyle(ShepherdPalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.bottom, 24)
-            Spacer(minLength: 0)
-            ShepherdArtwork.analyst.resizable().scaledToFit()
-                .frame(width: 185)
-                .padding(.trailing, 12)
-                .offset(y: 5)
+    private func startNewChat() {
+        session.newThread()
+        showThreadsSheet = false
+        typing = true
+    }
+
+    // MARK: Welcome
+
+    private var modelIsMissing: Bool { session.modelNotice != nil && !session.isCheckingModels }
+
+    private var welcome: some View {
+        VStack(spacing: 14) {
+            (modelIsMissing ? ShepherdArtwork.puzzled : ShepherdArtwork.analyst)
+                .resizable().scaledToFit()
+                .frame(height: 130)
                 .accessibilityHidden(true)
+            Text("Ask Shepherd")
+                .font(.system(size: 32, weight: .semibold, design: .serif))
+                .accessibilityAddTraits(.isHeader)
+            Text("Ask about your spending, balances or investments. Shepherd does the math.")
+                .foregroundStyle(ShepherdPalette.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 10)], spacing: 10) {
+                ForEach(examples, id: \.self) { example in
+                    SuggestionButton(text: example) {
+                        session.question = example
+                        if session.canSubmit { send() } else { typing = true }
+                    }
+                }
+            }
+            .padding(.top, 12)
         }
-        .zIndex(1)
+        .frame(maxWidth: .infinity)
     }
+
+    // MARK: Composer
+
+    private func send() {
+        guard session.canSubmit else { return }
+        session.beginAsk(clearDraftOnSuccess: true)
+        typing = true
+    }
+
+    @ViewBuilder private var notices: some View {
+        if let notice = session.modelNotice {
+            HStack(spacing: 8) {
+                Text(notice).foregroundStyle(ShepherdPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if modelIsMissing {
+                    Button("Check again") { Task { await session.refreshModels() } }
+                }
+            }
+            .font(.callout)
+        }
+        if let warning = session.memoryNotice {
+            Label(warning, systemImage: "exclamationmark.triangle")
+                .font(.callout)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(session.turns.isEmpty ? "What would you like to know?" : "Ask a follow-up", text: $session.question, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .lineLimit(1...7)
+                .focused($typing)
+                .onSubmit(send)
+                .onKeyPress(.return, phases: .down) { press in
+                    guard press.modifiers.contains(.shift) else { return .ignored }
+                    let window = NSApp.currentEvent?.window ?? NSApp.keyWindow
+                    guard let editor = window?.firstResponder as? NSTextView else { return .ignored }
+                    editor.insertNewlineIgnoringFieldEditor(nil)
+                    return .handled
+                }
+                .accessibilityHint("Return sends. Shift-Return adds a line.")
+            HStack(spacing: 12) {
+                modelMenu
+                Button("Model settings", systemImage: "slider.horizontal.3") { showSettings.toggle() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Model settings and diagnostics")
+                    .popover(isPresented: $showSettings, arrowEdge: .top) { AnalystSettingsView(session: session) }
+                Spacer()
+                Label("Read-only", systemImage: "lock")
+                    .font(.caption)
+                    .foregroundStyle(ShepherdPalette.secondary)
+                    .help("Shepherd can read your ledger to answer, but can’t change it")
+                if session.working {
+                    Button("Stop", systemImage: "stop.fill") { session.stop() }
+                        .buttonStyle(ComposerButtonStyle())
+                        .keyboardShortcut(.cancelAction)
+                        .help("Stop and keep your question")
+                        .accessibilityHint("Cancels the local model request and keeps your question")
+                } else {
+                    Button("Ask", systemImage: "arrow.up", action: send)
+                        .buttonStyle(ComposerButtonStyle())
+                        .disabled(!session.canSubmit)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .help("Ask")
+                }
+            }
+        }
+        .shepherdPanel(padding: 14)
+        .overlay {
+            if typing {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(ShepherdPalette.accent, lineWidth: 1.5).allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var modelMenu: some View {
+        Menu {
+            Picker("Local model", selection: Binding(get: { session.selectedModel }, set: session.selectModel)) {
+                if !session.models.contains(session.selectedModel) {
+                    Text("\(session.selectedModel) (not installed)").tag(session.selectedModel)
+                }
+                ForEach(session.models, id: \.self) { name in Text(name).tag(name) }
+            }
+            .pickerStyle(.inline)
+            Picker("Analysis mode", selection: $session.mode) {
+                ForEach(AnalystMode.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Button("Refresh models") { Task { await session.refreshModels() } }
+        } label: {
+            Text("\(session.selectedModel) · \(session.mode.rawValue)").lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.callout)
+        .disabled(session.working || session.refreshing)
+        .accessibilityLabel("Model and analysis mode")
+        .accessibilityValue("\(session.selectedModel), \(session.mode.rawValue)")
+    }
+
+    // MARK: Conversations
 
     private var threadsSidebar: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Conversations").font(.headline)
                 Spacer()
-                Button("New chat", systemImage: "plus") {
-                    session.newThread()
-                    showThreadsSheet = false
-                }
-                .labelStyle(.iconOnly)
-                .help("New chat")
+                Button("New chat", systemImage: "plus") { startNewChat() }
+                    .labelStyle(.iconOnly)
+                    .help("New chat")
             }
             TextField("Search conversations", text: Binding(
                 get: { session.searchQuery },
@@ -876,50 +1145,8 @@ struct AnalystChatView: View {
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(session.threads) { thread in
-                            let selected = session.activeThreadID == thread.id
-                            HStack(spacing: 6) {
-                                Button {
-                                    showThreadsSheet = false
-                                    Task { await session.selectThread(thread.id) }
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(thread.title)
-                                            .font(.subheadline.weight(selected ? .semibold : .regular))
-                                            .lineLimit(1)
-                                        Text(thread.updatedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
-                                            .font(.caption2)
-                                            .foregroundStyle(ShepherdPalette.secondary)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                Menu {
-                                    Button("Rename") {
-                                        renameDraft = thread.title
-                                        renamingThread = thread
-                                    }
-                                    Button("Delete", role: .destructive) {
-                                        Task { await session.deleteThread(thread.id) }
-                                    }
-                                } label: {
-                                    Image(systemName: "ellipsis.circle")
-                                        .foregroundStyle(ShepherdPalette.secondary)
-                                }
-                                .menuStyle(.borderlessButton)
-                                .frame(width: 22)
-                                .accessibilityLabel("Actions for \(thread.title)")
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                selected ? ShepherdPalette.accent.opacity(0.12) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            )
-                        }
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(session.threads) { threadRow($0) }
                     }
                 }
             }
@@ -929,270 +1156,49 @@ struct AnalystChatView: View {
         .background(ShepherdPalette.canvas)
     }
 
-    private var composer: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Picker("Local model", selection: Binding(get: { session.selectedModel }, set: session.selectModel)) {
-                    if !session.models.contains(session.selectedModel) {
-                        Text(session.selectedModel).tag(session.selectedModel).disabled(true)
-                    }
-                    ForEach(session.models, id: \.self) { name in Text(name).tag(name) }
+    private func threadRow(_ thread: ConversationThread) -> some View {
+        let selected = session.activeThreadID == thread.id
+        return HStack(spacing: 6) {
+            Button {
+                showThreadsSheet = false
+                Task { await session.selectThread(thread.id) }
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(thread.title)
+                        .font(.subheadline.weight(selected ? .semibold : .regular))
+                        .lineLimit(1)
+                    Text(thread.updatedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                        .font(.caption2)
+                        .foregroundStyle(ShepherdPalette.secondary)
                 }
-                .disabled(session.working || session.refreshing || session.models.isEmpty)
-                Picker("Analysis mode", selection: $session.mode) {
-                    ForEach(AnalystMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .disabled(session.working)
-                Button("Refresh models", systemImage: "arrow.clockwise") {
-                    Task { await session.refreshModels() }
-                }
-                .disabled(session.working || session.refreshing)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            if let notice = session.modelNotice {
-                Text(notice).font(.callout).foregroundStyle(ShepherdPalette.secondary)
-            }
-            if let warning = session.memoryNotice {
-                Label(warning, systemImage: "exclamationmark.triangle")
-                    .font(.callout).foregroundStyle(.orange)
-            }
-            DisclosureGroup("Runtime controls and diagnostics") {
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                    GridRow { Text("Status"); Text(session.runtimeStatus.label).foregroundStyle(ShepherdPalette.secondary) }
-                    GridRow { Text("Tool budget"); Text("\(session.mode.defaultToolBudget) read steps maximum").foregroundStyle(ShepherdPalette.secondary) }
-                    GridRow { Text("Usage"); Text(session.usageNotice).foregroundStyle(ShepherdPalette.secondary) }
-                    if let elapsed = session.elapsed {
-                        GridRow { Text("Last request"); Text(elapsed.formatted(.units(allowed: [.seconds, .milliseconds]))).monospacedDigit().foregroundStyle(ShepherdPalette.secondary) }
-                    }
-                }
-                .font(.caption)
-                HStack {
-                    TextField("Context tokens", value: Binding(get: { session.settings.contextTokens }, set: { var value = session.settings; value.contextTokens = $0; session.settings = value }), format: .number)
-                    TextField("Timeout (seconds)", value: Binding(get: { Int(session.settings.timeoutSeconds) }, set: { var value = session.settings; value.timeoutSeconds = TimeInterval($0); session.settings = value }), format: .number)
-                    TextField("Unload after (seconds)", value: Binding(get: { Int(session.settings.idleUnloadSeconds) }, set: { var value = session.settings; value.idleUnloadSeconds = TimeInterval($0); session.settings = value }), format: .number)
-                }
-                .textFieldStyle(.roundedBorder)
-                .disabled(session.working)
-                TextField("Answer voice preference", text: Binding(get: { session.settings.voicePreference }, set: { var value = session.settings; value.voicePreference = $0; session.settings = value }))
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(session.working)
-                HStack {
-                    Text(session.settingsNotice).font(.caption).foregroundStyle(ShepherdPalette.secondary)
-                    Spacer()
-                    Button("Use \(session.mode.rawValue) defaults") { session.resetSettingsForMode() }
-                        .font(.caption)
-                        .disabled(session.working)
-                }
-            }
-            .accessibilityLabel("Runtime controls and diagnostics")
-            TextField("What would you like to know?", text: $session.question, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.system(size: 16))
-                .lineLimit(3...7)
-                .focused($typing)
-                .disabled(session.working)
-            HStack(spacing: 8) {
-                Label(session.progress?.label ?? "Read-only", systemImage: "lock")
-                    .font(.subheadline)
-                    .foregroundStyle(ShepherdPalette.secondary)
-                Spacer()
-                if let start = session.startedAt {
-                    if !reduceMotion {
-                        ShepherdFetch(start: start)
-                            .frame(width: 150, height: 35)
-                            .accessibilityHidden(true)
-                    }
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        let elapsed = start.duration(to: .now)
-                        Label(elapsed.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2))),
-                              systemImage: "clock")
-                            .monospacedDigit()
-                            .accessibilityLabel("Elapsed time")
-                            .accessibilityValue(elapsed.formatted(.units(allowed: [.minutes, .seconds])))
-                    }
-                    Button("Stop", systemImage: "stop.fill") { session.stop() }
-                        .accessibilityHint("Cancels the local model request and keeps your question")
-                } else {
-                    Button("Ask", systemImage: "arrow.up") { session.beginAsk(clearDraftOnSuccess: true) }
-                        .disabled(!session.canSubmit)
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .buttonStyle(ShepherdActionStyle())
-                }
-            }
-        }
-        .shepherdPanel()
-        .overlay {
-            if typing {
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(ShepherdPalette.accent, lineWidth: 1.5).allowsHitTesting(false)
-            }
-        }
-    }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
 
-    private var suggestions: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Try a question").font(.headline)
-            ForEach(examples, id: \.self) { example in
-                Button {
-                    session.question = example
-                    typing = true
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "arrow.up.left").foregroundStyle(ShepherdPalette.accent)
-                        Text(example).multilineTextAlignment(.leading)
-                        Spacer()
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
+            Menu {
+                Button("Rename") {
+                    renameDraft = thread.title
+                    renamingThread = thread
                 }
-                .buttonStyle(.plain)
-                Divider()
-            }
-        }
-    }
-
-    private var turnsList: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            ForEach(session.turns) { turn in
-                turnCard(turn)
-            }
-        }
-    }
-
-    private func turnCard(_ turn: ConversationTurn) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(turn.question)
-                        .font(.headline)
-                        .textSelection(.enabled)
-                    HStack(spacing: 8) {
-                        Text("\(turnStatusTitle(turn)) · \(turn.model) · \(turn.mode.rawValue)")
-                            .font(.caption)
-                            .foregroundStyle(ShepherdPalette.secondary)
-                        Text(turn.updatedAt, format: .dateTime.hour().minute())
-                            .font(.caption)
-                            .foregroundStyle(ShepherdPalette.secondary)
-                    }
+                Button("Delete", role: .destructive) {
+                    Task { await session.deleteThread(thread.id) }
                 }
-                Spacer()
-                Button("Retry", systemImage: "arrow.clockwise") {
-                    session.beginRetryTurn(turn.id)
-                }
-                .font(.caption)
-                .disabled(session.working || session.modelNotice != nil)
-            }
-
-            if session.isTurnStale(turn) {
-                Label("Ledger updated since this answer — results may be stale. Retry to refresh.", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            if turn.status == .reviewRequired {
-                reviewRequest(turn)
-            } else {
-                Text(turn.answer)
-                    .textSelection(.enabled)
-            }
-
-            if !turn.evidence.isEmpty {
-                Divider()
-                ToolEvidenceView(evidence: turn.evidence)
-            } else if turn.status == .completed, !turn.sql.isEmpty {
-                Label("Custom read. This total may differ from your dashboard.", systemImage: "info.circle")
-                    .font(.caption)
+            } label: {
+                Image(systemName: "ellipsis")
                     .foregroundStyle(ShepherdPalette.secondary)
             }
-
-            if !turn.rows.isEmpty {
-                Divider()
-                DisclosureGroup(turn.truncated ? "View data (\(turn.rows.count) · partial)" : "View data (\(turn.rows.count))") {
-                    if turn.evidence.isEmpty {
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(turn.rows.indices, id: \.self) { index in
-                                let row = turn.rows[index]
-                                Text(row.keys.sorted().map { "\($0): \(row[$0] ?? "")" }.joined(separator: ", "))
-                                    .font(.callout)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        .padding(.top, 8)
-                    } else {
-                        ToolRowsView(rows: turn.rows).padding(.top, 8)
-                    }
-                }
-            }
-            if !turn.sql.isEmpty {
-                Divider()
-                DisclosureGroup("View SQL") {
-                    Text(turn.sql).font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
-                }
-            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 22)
+            .accessibilityLabel("Actions for \(thread.title)")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .shepherdPanel()
-    }
-
-    @ViewBuilder
-    private func reviewRequest(_ turn: ConversationTurn) -> some View {
-        if let pending = session.pendingReview, pending.turnID == turn.id {
-            ReviewRequestView(
-                request: pending.request,
-                disabled: !session.canDecideReview(for: turn),
-                needsModel: session.modelNotice != nil,
-                approve: { session.beginReviewAction { await $0.approveReview() } },
-                overview: { session.beginReviewAction { await $0.useOverviewInstead() } },
-                cancel: { session.beginReviewAction { await $0.cancelReview() } }
-            )
-        } else {
-            Text("This question needed a full review, and that request has ended. Choose Retry to be asked again.")
-                .textSelection(.enabled)
-        }
-    }
-
-    private func turnStatusTitle(_ turn: ConversationTurn) -> String {
-        switch turn.status {
-        case .completed: turn.evidence.isEmpty ? "Answer" : "Calculated by Shepherd"
-        case .clarification: "Clarification needed"
-        case .failed: "Couldn’t answer"
-        case .cancelled: "Cancelled"
-        case .reviewRequired: "Needs your approval"
-        }
-    }
-
-    private var legacySingleResult: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(session.failed ? "Query failed" : "Answer").font(.title2.weight(.semibold))
-            Text("Model · \(session.turnModel)").font(.subheadline).foregroundStyle(ShepherdPalette.secondary)
-            Text(session.answer).textSelection(.enabled)
-            if !session.rows.isEmpty {
-                Divider()
-                DisclosureGroup("View data (\(session.rows.count))") {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(session.rows.indices, id: \.self) { index in
-                            let row = session.rows[index]
-                            Text(row.keys.sorted().map { "\($0): \(row[$0] ?? "")" }.joined(separator: ", "))
-                                .font(.callout)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(.top, 8)
-                }
-            }
-            if !session.sql.isEmpty {
-                Divider()
-                DisclosureGroup("View SQL") {
-                    Text(session.sql).font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .shepherdPanel()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            selected ? ShepherdPalette.accent.opacity(0.12) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
     }
 }
