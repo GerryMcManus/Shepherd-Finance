@@ -217,19 +217,10 @@ extension DatabaseManager: ChangeStore {
     /// Applies exactly what was shown. Call this only from the user's Apply action.
     func applyProposal(_ shown: ChangeProposal, group: CategoryGroup?, remember: Bool) async throws -> ChangeProposal {
         try await openWriter().write { db in
-            var proposal = shown
-            if let stored = try Self.proposal(db, shown.id) {
-                guard stored.status == .pending else { throw ChangeError.alreadyDecided }
-                guard stored.isSameChange(as: shown) else { throw ChangeError.stale }
-                proposal = stored
-            } else {
-                // A preview that was never saved comes from an approved memory rule that still stands.
-                guard shown.status == .pending, case .category(let category?) = shown.change,
-                      let rule = try Self.allMemories(db).first(where: { $0.id == shown.memoryID }), rule.status == .approved,
-                      rule.expiresAt.map({ $0 > Date() }) ?? true, QuestionRouter.stems(rule.category) == QuestionRouter.stems(category),
-                      shown.rows.allSatisfy({ rule.matches(merchant: $0.merchant) })
-                else { throw ChangeError.stale }
-            }
+            // A preview that was never saved can't be applied.
+            guard var proposal = try Self.proposal(db, shown.id) else { throw ChangeError.stale }
+            guard proposal.status == .pending else { throw ChangeError.alreadyDecided }
+            guard proposal.isSameChange(as: shown) else { throw ChangeError.stale }
             let now = Date()
             try Self.apply(db, &proposal, group: proposal.needsGroup ? group : nil, now: now)
             if remember, case .category(let category?) = proposal.change, let merchant = proposal.selection?.merchant {
@@ -237,6 +228,20 @@ extension DatabaseManager: ChangeStore {
                                  conflict: .replace, now: now)
             }
             return proposal
+        }
+    }
+
+    /// Files everything ticked in the review list, or nothing. Call this only from its Apply button.
+    func applyReview(_ shown: [ChangeProposal]) async throws {
+        try await openWriter().write { db in
+            let current = try Self.revision(db), now = Date()
+            guard shown.allSatisfy({ $0.revision == current && $0.status == .pending }) else { throw ChangeError.stale }
+            for var change in shown {
+                guard case .category(.some) = change.change, try Self.proposal(db, change.id) == nil else { throw ChangeError.alreadyDecided }
+                // Earlier changes in this same write moved the revision on. Each row is still checked.
+                change.revision = try Self.revision(db)
+                try Self.apply(db, &change, group: nil, now: now)
+            }
         }
     }
 

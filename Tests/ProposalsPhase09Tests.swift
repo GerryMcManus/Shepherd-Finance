@@ -327,11 +327,6 @@ final class ProposalsPhase09Tests: XCTestCase {
         let stored = try await database.fetchProposals(ids: [decided.id])
         XCTAssertEqual(stored.first?.status, .pending)
 
-        // A memory rule covers its own merchant and category only.
-        let rule = ApprovedMemory(kind: .merchantCategory, merchant: "Green Market", category: "Groceries")
-        try await database.approveMemory(rule)
-        guard case .proposal(let wrong) = planner.plan(.category("Travel"), rows: [rows[2]], selection: nil, source: .memory, memoryID: rule.id) else { return XCTFail() }
-        await expect(ChangeError.stale) { _ = try await database.applyProposal(wrong, group: nil, remember: false) }
     }
 
     // MARK: Memories
@@ -475,13 +470,17 @@ final class ProposalsPhase09Tests: XCTestCase {
         try await database.save(transactions: [new, lookalike])
         var now = try await ledger(database)
         XCTAssertNil(now[new.id]?.category)
-        let planner = ChangePlanner(read: try await database.readLedgerSnapshot(), policy: Self.policy, now: Self.today)
-        let suggested = planner.suggestions(from: try await database.fetchMemories())
-        XCTAssertEqual(suggested.map { $0.rows.map(\.id) }, [[new.id]])
-        _ = try await database.applyProposal(suggested[0], group: nil, remember: false)
+        let review = CategoryReview(provider: ScriptedModel(), defaults: UserDefaults(suiteName: UUID().uuidString)!, policy: Self.policy,
+                                    ledger: { try await database.readLedgerSnapshot() }, memories: { try await database.fetchMemories() },
+                                    save: { try await database.applyReview($0) })
+        await review.start()
+        let suggested = review.items.filter { $0.suggestion?.origin == .memory }
+        XCTAssertEqual(suggested.map { $0.group.rows.map(\.id) }, [[new.id]])
+        let applied = await review.apply()
+        XCTAssertTrue(applied)
         now = try await ledger(database)
         XCTAssertEqual(now[new.id]?.category, "Groceries")
-        await expect(ChangeError.alreadyDecided) { _ = try await database.applyProposal(suggested[0], group: nil, remember: false) }
+        XCTAssertNil(now[lookalike.id]?.category)
 
         // “Always” in chat suggests a memory and changes nothing.
         let always = try await ask(session, "Always categorize Corner Cafe as Travel")
@@ -591,7 +590,7 @@ final class ProposalsPhase09Tests: XCTestCase {
         for question in ["The Green Market stuff should be labelled as groceries", "Could you fix Zed Person so it's a transfer?"] {
             let turn = try await ask(session, question)
             print("LIVE", question, "|", turn.status, "|", turn.answer)
-            XCTAssertTrue([.proposal, .clarification, .failed].contains(turn.status), turn.answer)
+            XCTAssertTrue(turn.proposalID == nil || turn.status == .proposal, turn.answer)
         }
         let after = try await ledger(database)
         XCTAssertEqual(after, before)

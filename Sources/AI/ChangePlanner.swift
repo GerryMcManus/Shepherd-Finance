@@ -132,7 +132,7 @@ struct ChangePlanner {
     }
 
     func plan(_ change: LedgerChange, rows found: [Transaction], selection: ChangeSelection?, source: ChangeProposal.Source,
-              threadID: UUID? = nil, memoryID: UUID? = nil) -> Plan {
+              threadID: UUID? = nil) -> Plan {
         var notes: [String] = []
         var rows = found
         if case .transfer = change {
@@ -155,7 +155,7 @@ struct ChangePlanner {
             change: change, selection: selection,
             rows: changed.sorted { ($1.postedAt, $0.merchant, $0.id.uuidString) < ($0.postedAt, $1.merchant, $1.id.uuidString) }
                 .map { ProposedRow($0, account: accounts[$0.accountID] ?? "Unknown account") },
-            notes: notes, revision: read.revision, source: source, threadID: threadID, memoryID: memoryID, createdAt: now
+            notes: notes, revision: read.revision, source: source, threadID: threadID, createdAt: now
         )
         if case .transfer(false) = change {
             let filed = changed.filter { row in
@@ -178,42 +178,69 @@ struct ChangePlanner {
     func updated(_ old: ChangeProposal) -> Plan {
         guard let selection = old.selection else {
             let ids = Set(old.rows.map(\.id))
-            return plan(old.change, rows: snapshot.transactions.filter { ids.contains($0.id) }, selection: nil, source: old.source,
-                        threadID: old.threadID, memoryID: old.memoryID)
+            return plan(old.change, rows: snapshot.transactions.filter { ids.contains($0.id) }, selection: nil, source: old.source, threadID: old.threadID)
         }
         return plan(old.change, selecting: selection, source: old.source, threadID: old.threadID)
     }
 
-    /// Uncategorized rows that approved merchant rules cover. The most specific rule wins.
-    func suggestions(from memories: [ApprovedMemory]) -> [ChangeProposal] {
-        let rules = memories.filter { $0.status == .approved && $0.kind == .merchantCategory && ($0.expiresAt.map { $0 > now } ?? true) }
-            .sorted { ($1.merchant.count, $0.merchant) < ($0.merchant.count, $1.merchant) }
-        var remaining = rules.isEmpty ? [] : snapshot.transactions.filter { $0.category == nil && !$0.isTransfer }
-        return rules.compactMap { rule in
-            let rows = remaining.filter { rule.matches(merchant: $0.merchant) }.prefix(Self.rowLimit)
-            guard !rows.isEmpty, case .proposal(let proposal) = plan(.category(categoryLabel(rule.category)), rows: Array(rows), selection: nil, source: .memory, memoryID: rule.id)
-            else { return nil }
-            let ids = Set(rows.map(\.id))
-            remaining.removeAll { ids.contains($0.id) }
-            return proposal
+    /// Known categories the user can pick without saying how they count.
+    var knownCategories: [String] {
+        var seen = Set<String>()
+        return (Self.commonCategories + snapshot.categories.map(\.name) + snapshot.transactions.filter { !$0.needsReview }.compactMap(\.category))
+            .filter { hasMeaning($0) && seen.insert(TransactionClassifier.normalizedKey($0)).inserted }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    func role(of category: String) -> CategoryRole? { roles[TransactionClassifier.normalizedKey(category)]?.role }
+
+    /// A change the user checked in the review list.
+    func reviewed(_ category: String, rows: [Transaction]) -> ChangeProposal {
+        let accounts = Dictionary(snapshot.accounts.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        return ChangeProposal(
+            change: .category(category), rows: rows.sorted { $0.postedAt > $1.postedAt }.map { ProposedRow($0, account: accounts[$0.accountID] ?? "Unknown account") },
+            impacts: ["": impact(of: .category(category), on: rows, group: nil)], needsGroup: !hasMeaning(category),
+            revision: read.revision, source: .review, createdAt: now)
+    }
+
+    /// What filing all of these at once does to spending and income.
+    func effect(of categories: [UUID: String]) -> [String] {
+        let rows = snapshot.transactions.filter { categories[$0.id] != nil }
+        return totals(for: rows, in: snapshot) { row in
+            row.category = categories[row.id]; row.needsReview = false
         }
     }
 
     // MARK: Impact
 
     private func impact(of change: LedgerChange, on rows: [Transaction], group: CategoryGroup?) -> [String] {
+        var after = snapshot
+        if case .category(let name?) = change, let group { after.categories.append(LedgerCategoryRecord(name: name, parentGroup: group.rawValue)) }
+        var result = totals(for: rows, in: after) { row in
+            let state = LedgerRowState(row).applying(change)
+            row.category = state.category; row.needsReview = state.needsReview; row.isTransfer = state.isTransfer
+        }
+        if case .category(let name?) = change {
+            let role = TransactionClassifier.mergedCategoryRoles(policy: policy, records: after.categories)[TransactionClassifier.normalizedKey(name)]?.role
+            let deposits = rows.filter { $0.amount > 0 }.count
+            if case .expense? = role, deposits > 0 {
+                result.append("\(Self.count(deposits)) \(deposits == 1 ? "is" : "are") money coming in, so \(deposits == 1 ? "it counts" : "they count") as a refund and lower\(deposits == 1 ? "s" : "") your spending.")
+            }
+        }
+        return result
+    }
+
+    /// Compares totals over the days these rows cover, before and after the edit.
+    private func totals(for rows: [Transaction], in base: FinancialLedgerSnapshot, edit: (inout Transaction) -> Void) -> [String] {
         let days = rows.map { LedgerCalendar.ledgerDay(for: $0.postedAt, interpretation: policy.dateInterpretation, calendar: policy.calendar) }
         guard let start = days.min(), let end = days.max() else { return [] }
         let ids = Set(rows.map(\.id))
-        var after = snapshot
-        after.transactions = snapshot.transactions.map { row in
+        var after = base
+        after.transactions = base.transactions.map { row in
             guard ids.contains(row.id) else { return row }
-            let state = LedgerRowState(row).applying(change)
             var next = row
-            next.category = state.category; next.needsReview = state.needsReview; next.isTransfer = state.isTransfer
+            edit(&next)
             return next
         }
-        if case .category(let name?) = change, let group { after.categories.append(LedgerCategoryRecord(name: name, parentGroup: group.rawValue)) }
         // The range covers whole past days, so today never trims a row the change includes.
         let scope = LedgerCalendar.resolveScope(.custom(start: start, end: end), asOf: max(now, end.startOfDay(in: policy.calendar)), calendar: policy.calendar)
         func flow(_ snapshot: FinancialLedgerSnapshot) -> CashFlowCurrencyResult? {
@@ -226,15 +253,7 @@ struct ChangePlanner {
         }
         let lines = [line("Spending", old.netExpenses, new.netExpenses), line("Income", old.income, new.income)].compactMap { $0 }
         let range = start == end ? "On \(Self.name(start))" : "From \(Self.name(start)) to \(Self.name(end))"
-        var result = lines.isEmpty ? ["Total spending and income stay the same."] : ["\(range): " + lines.joined(separator: " ")]
-        if case .category(let name?) = change {
-            let role = TransactionClassifier.mergedCategoryRoles(policy: policy, records: after.categories)[TransactionClassifier.normalizedKey(name)]?.role
-            let deposits = rows.filter { $0.amount > 0 }.count
-            if case .expense? = role, deposits > 0 {
-                result.append("\(Self.count(deposits)) \(deposits == 1 ? "is" : "are") money coming in, so \(deposits == 1 ? "it counts" : "they count") as a refund and lower\(deposits == 1 ? "s" : "") your spending.")
-            }
-        }
-        return result
+        return lines.isEmpty ? ["Total spending and income stay the same."] : ["\(range): " + lines.joined(separator: " ")]
     }
 
     private static func name(_ day: LedgerDay) -> String {

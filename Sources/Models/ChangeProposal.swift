@@ -63,7 +63,7 @@ struct ChangeSelection: Codable, Equatable, Sendable {
 /// Apply button, writes, and only if the ledger still matches this preview.
 struct ChangeProposal: Codable, Equatable, Identifiable, Sendable {
     enum Status: String, Codable, Sendable { case pending, applied, declined, undone }
-    enum Source: String, Codable, Sendable { case chat, memory, manual }
+    enum Source: String, Codable, Sendable { case chat, memory, manual, review }
 
     var id = UUID()
     var change: LedgerChange
@@ -79,7 +79,6 @@ struct ChangeProposal: Codable, Equatable, Identifiable, Sendable {
     var revision: Int64
     var source: Source
     var threadID: UUID?
-    var memoryID: UUID?
     var status: Status = .pending
     var createdAt = Date()
     var decidedAt: Date?

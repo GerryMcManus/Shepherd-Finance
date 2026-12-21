@@ -297,7 +297,7 @@ struct MemoryManagerView: View {
 
     private func run(_ action: @escaping () async throws -> Void) {
         Task {
-            do { try await action(); await load(); await state.refreshSuggestions() } catch { self.error = error.localizedDescription }
+            do { try await action(); await load() } catch { self.error = error.localizedDescription }
         }
     }
 }
@@ -330,7 +330,6 @@ struct MemoryEditorView: View {
         Task {
             do {
                 try await state.database.approveMemory(memory, conflict: choice)
-                await state.refreshSuggestions()
                 dismiss()
             } catch {
                 if case MemoryError.conflict = error { hasConflict = true }
@@ -386,7 +385,7 @@ struct ChangeHistoryView: View {
     }
 
     private func detail(_ change: ChangeProposal) -> String {
-        let source = switch change.source { case .chat: "From chat"; case .memory: "From a memory"; case .manual: "Set by you" }
+        let source = switch change.source { case .chat: "From chat"; case .memory: "From a memory"; case .manual: "Set by you"; case .review: "From category review" }
         let when = change.undoneAt.map { "Undone \($0.formatted(date: .abbreviated, time: .shortened))" }
             ?? change.decidedAt.map { "Applied \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
         return "\(source) · \(when)"
@@ -401,48 +400,6 @@ struct ChangeHistoryView: View {
             do { _ = try await state.database.undoProposal(change.id); error = nil } catch { self.error = error.localizedDescription }
             await state.refresh()
             await load()
-        }
-    }
-}
-
-// MARK: - Transactions
-
-/// Rows that approved merchant memories cover. Each group still needs its own Apply.
-struct MemorySuggestionsSheet: View {
-    @EnvironmentObject private var state: AppState
-    @Environment(\.dismiss) private var dismiss
-    @State private var error: String?
-    @State private var busy = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("Suggested from your memories").font(.title2.weight(.semibold))
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            if let error { Text(error).foregroundStyle(ShepherdPalette.accent).fixedSize(horizontal: false, vertical: true) }
-            if state.suggestedChanges.isEmpty { Text("Nothing left to review.").foregroundStyle(ShepherdPalette.secondary) }
-            ScrollView {
-                VStack(spacing: 14) {
-                    ForEach(state.suggestedChanges, id: \.memoryID) { proposal in
-                        ChangeProposalView(proposal: proposal, busy: busy,
-                                           apply: { group, _ in apply(proposal, group) },
-                                           decline: { state.hideSuggestion(proposal) })
-                    }
-                }
-            }
-        }
-        .padding(24).frame(width: 600, height: 560)
-        .background(ShepherdPalette.canvas)
-    }
-
-    private func apply(_ proposal: ChangeProposal, _ group: CategoryGroup?) {
-        busy = true
-        Task {
-            defer { busy = false }
-            do { _ = try await state.database.applyProposal(proposal, group: group, remember: false); error = nil } catch { self.error = error.localizedDescription }
-            await state.refresh()
         }
     }
 }

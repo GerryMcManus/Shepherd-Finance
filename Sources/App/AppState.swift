@@ -13,9 +13,9 @@ final class AppState: ObservableObject {
     @Published var transferCandidates: [TransferCandidate] = []
     @Published var importBatches: [ImportBatchRecord] = []
     @Published var categories: [LedgerCategoryRecord] = []
-    /// Uncategorized rows covered by approved merchant memories. Nothing is applied without the user.
-    @Published private(set) var suggestedChanges: [ChangeProposal] = []
-    private var hiddenSuggestions: Set<UUID> = []
+    /// Transactions that still need a category.
+    @Published private(set) var needsCategory: Set<UUID> = []
+    private(set) lazy var categoryReview = CategoryReview(database: database)
     private var importScopes: [URL] = []
     @Published var marketStatus: String?
     @Published private(set) var refreshingMarket = false
@@ -39,7 +39,7 @@ final class AppState: ObservableObject {
             importBatches = try await database.fetchImportBatches()
             categories = try await database.fetchCategories()
             await loadPortfolio()
-            await refreshSuggestions()
+            findRowsNeedingCategory()
             isUnlocked = true
             do { try inbox.start { [weak self] in self?.refreshInbox() } } catch { errorMessage = "Unable to watch Inbox: \(error.localizedDescription)" }
         } catch { errorMessage = error.localizedDescription }
@@ -80,20 +80,19 @@ final class AppState: ObservableObject {
             importBatches = try await database.fetchImportBatches()
             categories = try await database.fetchCategories()
         } catch { errorMessage = error.localizedDescription }
-        await refreshSuggestions()
+        findRowsNeedingCategory()
     }
 
-    func refreshSuggestions() async {
-        guard let memories = try? await database.fetchMemories(), memories.contains(where: { $0.status == .approved && $0.kind == .merchantCategory }),
-              let read = try? await database.readLedgerSnapshot() else { suggestedChanges = []; return }
-        suggestedChanges = ChangePlanner(read: read, policy: FinancialCalculationPolicy(), now: Date()).suggestions(from: memories)
-            .filter { $0.memoryID.map { !hiddenSuggestions.contains($0) } ?? true }
+    private func findRowsNeedingCategory() {
+        needsCategory = Set(CategoryReview.rowsNeedingCategory(financialSnapshot).map(\.id))
     }
 
-    /// Hides one suggestion until Shepherd is opened again. The memory stays.
-    func hideSuggestion(_ proposal: ChangeProposal) {
-        if let id = proposal.memoryID { hiddenSuggestions.insert(id) }
-        suggestedChanges.removeAll { $0.memoryID == proposal.memoryID }
+    /// What the category column says, including rows that need no category.
+    func categoryLabel(_ row: Transaction) -> String {
+        if let category = row.category { return category }
+        if needsCategory.contains(row.id) { return "Needs review" }
+        let kind = accounts.first { $0.id == row.accountID }?.kind
+        return !row.isTransfer && kind?.isInvestment == true ? "Investment activity" : "Transfer"
     }
 
     /// Saves today's balance. For cards and loans, `amount` is what the user owes.
@@ -152,8 +151,8 @@ final class AppState: ObservableObject {
         let matched = outstanding.subtracting(pending.map(\.id)).count
         if matched > 0 { parts.append("\(matched) pending matched") }
         var message = "Imported \(result.committedFiles) file(s): \(parts.joined(separator: ", "))."
-        let uncategorized = transactions.filter { !known.contains($0.id) && $0.category == nil }.count
-        if uncategorized > 0 { message += " \(uncategorized) need a category." }
+        let uncategorized = needsCategory.subtracting(known).count
+        if uncategorized > 0 { message += " \(uncategorized) need a category. Choose Review categories in Transactions." }
         if !result.batchIDs.isEmpty {
             message += " Balances of accounts you already had did not change. To undo transactions, open Reconcile → Import History."
         }
@@ -229,7 +228,7 @@ final class AppState: ObservableObject {
             importBatches = []
             categories = []
             marketStatus = nil
-            suggestedChanges = []
+            needsCategory = []
             notice = "All accounts, transactions, holdings, reconciliation records, saved conversations, memories and change history have been cleared."
         } catch {
             errorMessage = error.localizedDescription

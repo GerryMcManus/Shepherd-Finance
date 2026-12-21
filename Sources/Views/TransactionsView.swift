@@ -7,7 +7,7 @@ struct TransactionsView: View {
     @State private var syncSetup = false
     @State private var showingPending = false
     @State private var showingReconciliation = false
-    @State private var showingSuggestions = false
+    @State private var showingReview = false
     @State private var importing: ImportRequest?
     @State private var selected = Set<UUID>()
     @State private var categorizing: CategoryEdit?
@@ -16,7 +16,7 @@ struct TransactionsView: View {
         guard !query.isEmpty else { return state.transactions }
         return state.transactions.filter {
             $0.merchant.localizedCaseInsensitiveContains(query)
-            || ($0.category ?? "Needs review").localizedCaseInsensitiveContains(query)
+            || state.categoryLabel($0).localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -44,14 +44,18 @@ struct TransactionsView: View {
                     importButton
                 }
             } else {
-                let suggested = state.suggestedChanges.reduce(0) { $0 + $1.rows.count }
-                if suggested > 0 {
+                if !state.needsCategory.isEmpty {
+                    let count = state.needsCategory.count
                     HStack {
-                        Text("Your memories cover \(suggested) uncategorized transaction\(suggested == 1 ? "" : "s").")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(count) transaction\(count == 1 ? " needs" : "s need") a category").fontWeight(.semibold)
+                            Text("Shepherd suggests categories with the AI model on this Mac. You check them before anything changes.")
+                                .font(.callout).foregroundStyle(ShepherdPalette.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                         Spacer()
-                        Button("Review…") { showingSuggestions = true }
+                        Button("Review categories…") { showingReview = true }.buttonStyle(ShepherdActionStyle())
                     }
-                    .shepherdPanel(padding: 12)
+                    .shepherdPanel(padding: 14)
                 }
                 let results = filtered
                 HStack {
@@ -77,7 +81,7 @@ struct TransactionsView: View {
         }
         .padding(26)
         .sheet(item: $categorizing) { CategoryEditorView(edit: $0) }
-        .sheet(isPresented: $showingSuggestions) { MemorySuggestionsSheet() }
+        .sheet(isPresented: $showingReview) { CategoryReviewView(review: state.categoryReview) }
         .sheet(isPresented: $syncSetup) { TransactionSyncView() }
         .sheet(isPresented: $showingPending) { PendingView() }
         .sheet(isPresented: $showingReconciliation) { ReconciliationView() }
@@ -122,9 +126,15 @@ struct TransactionsView: View {
                     .padding(.vertical, 9)
             }
             TableColumn("Category") { item in
-                Text(item.category ?? "Needs review")
-                    .foregroundStyle(item.needsReview ? ShepherdPalette.accent : ShepherdPalette.secondary)
-                    .lineLimit(1)
+                if item.category == nil, state.needsCategory.contains(item.id) {
+                    Button("Needs review") { categorizing = CategoryEdit(transactionIDs: [item.id]) }
+                        .buttonStyle(.plain).foregroundStyle(ShepherdPalette.accent)
+                        .help("Choose a category")
+                } else {
+                    Text(state.categoryLabel(item))
+                        .foregroundStyle(state.needsCategory.contains(item.id) ? ShepherdPalette.accent : ShepherdPalette.secondary)
+                        .lineLimit(1)
+                }
             }
             .width(min: 95, ideal: 105, max: 145)
             TableColumn("Account") { item in
@@ -143,6 +153,7 @@ struct TransactionsView: View {
         }
         .contextMenu(forSelectionType: UUID.self) { ids in
             Button("Set category…") { categorizing = CategoryEdit(transactionIDs: ids) }.disabled(ids.isEmpty)
+            Button("Review categories…") { showingReview = true }
         }
         .scrollContentBackground(.hidden)
         .alternatingRowBackgrounds(.disabled)
