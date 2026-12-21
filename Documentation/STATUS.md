@@ -2,7 +2,7 @@
 
 [Roadmap](ROADMAP.md) · [Spec](SPEC.md) · [Prompts](PROMPTS.md)
 
-**Next chat** — [08 · Verified financial tools and review consent](PROMPTS.md#phase-08). Phases 01–07 are verified. Start Phase 08 by adding typed financial tools routed through `Sources/Finance/` services and enforcing the full-review consent gate across tools and SQL.
+**Next chat** — [08 · Verified financial tools and review consent](PROMPTS.md#phase-08). Phases 01–07 are verified, with review fixes to 04–07 recorded below. Before starting, do the manual app check in the last entry. Start Phase 08 by adding typed financial tools routed through `Sources/Finance/` services and enforcing the full-review consent gate across tools and SQL.
 
 ## Phase tracker
 
@@ -118,3 +118,15 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - Updated `README.md` and added `Tests/DashboardPhase07Tests.swift` (3 tests verifying reference month totals match underlying drill-down rows, filter/preset switching, sparse history, missing balances, partial months, invalid custom dates, and encrypted SQLCipher `fetchFinancialSnapshot()` round-trip) plus `ShepherdUITests.testDashboardViewLayoutsEmptyPopulatedNarrowAndSheetsCleanly` (wide/narrow empty, populated, and drill-down/runway/coverage sheets).
 - Focused `DashboardPhase07Tests|FinancialCalculationsPhase06Tests|ShepherdUITests` passed 26 of 26 (0 failures). Full `swift test --build-system native` passed 118 of 120 executed with 2 opt-in skips (`AnalystTests.testLocalQwenWithSyntheticAccount` and `MarketDataTests.testLivePublicExamples`) and 0 failures. Unsigned Debug macOS Xcode build (`BUILD SUCCEEDED`), `git diff --check`, and `python3 scripts/scan_secrets.py --worktree` passed.
 - Interactive signed Mac app window / keyboard smoke test remains a manual check. Next eligible prompt is [08](PROMPTS.md#phase-08).
+
+### 2026-12-21 · Phases 04–07 · Review fixes on branch phase-4-7-fixes
+
+- **Categories** — `BankCSVParser` discarded CSV categories and the app had no way to set one, so bank imports showed zero income and expenses. The parser now reads `Category` or `Transaction Category`. `DatabaseManager.setCategory` and `CategoryEditorView` classify selected rows from Transactions and dashboard drill-downs. New names store their meaning in the existing `categories.parent_group`. No migration, and import fingerprints are unchanged.
+- **Classification** — direct deposits count as income. Unreviewed transfer and card payment labels, and inflows with an unrecognized category, are unclassified. Previously they counted as spending or refunds.
+- **Net worth** — the default `HistoricalMovementPolicy` is now `reconciledIntervalsOnly`. The chart and headline agree after the latest observation, and the dashboard counts later postings it leaves out. The earlier behaviour remains available as an explicit policy, and one Phase 06 test now opts into it.
+- **Runway** — account and kind filters keep only eligible liquid accounts, in both `DashboardReport` and `FinancialMetricsService.overview`.
+- **Transfers and reconciliation** — a transaction belongs to at most one approved transfer. Pairs already flagged on both legs and superseded one-sided notices no longer ask for review. Reconciliation compares ledger days, so evening balances exclude the next day. The sign picker starts with the right convention for a card or loan.
+- **Chat scope** — a complete new question drops earlier filters, while follow-ups keep them. Months without a year mean the latest one that has started. Named comparisons, last year and the verb "may" resolve correctly. Retrying an older turn no longer replaces the thread scope, and ledger changes during an answer leave it marked stale.
+- **Coverage** — the header says "No known gaps" instead of "Complete", because the ledger does not record which statement days were imported. Recording that remains open.
+- `Tests/PhaseReviewFixesTests.swift` covers these cases, including a CSV import through to dashboard totals. Full `swift test --build-system native` passed 132 of 134 with 2 opt-in skips. The unsigned Debug Mac build passed.
+- Not checked: the signed app with a sample statement, and live Qwen answers. Next eligible prompt is [08](PROMPTS.md#phase-08).

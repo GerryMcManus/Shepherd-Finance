@@ -275,7 +275,7 @@ enum CashFlowCalculator {
         // Unresolved transfer candidate impacts scoped to this period's transactions.
         let scopedTxIDs = Set(scopedPosted.map(\.id))
         let scopedUnresolvedCandidates = snapshot.transferCandidates.filter { candidate in
-            candidate.status == .pendingReview && (
+            candidate.isOpen && (
                 candidate.outflowID.map(scopedTxIDs.contains) == true
                 || candidate.secondaryOutflowID.map(scopedTxIDs.contains) == true
                 || candidate.inflowID.map(scopedTxIDs.contains) == true

@@ -283,6 +283,15 @@ final class AppState: ObservableObject {
         await refresh()
     }
 
+    @discardableResult
+    func setCategory(_ name: String?, group: CategoryGroup?, transactionIDs: Set<UUID>) async -> Bool {
+        do {
+            try await database.setCategory(name, group: group, transactionIDs: transactionIDs)
+            await refresh()
+            return true
+        } catch { errorMessage = error.localizedDescription; return false }
+    }
+
     func resolveTransferCandidate(id: UUID, decision: TransferCandidateStatus) async {
         do {
             try await database.resolveTransferCandidate(id: id, decision: decision)

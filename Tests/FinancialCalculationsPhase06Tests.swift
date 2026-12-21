@@ -957,12 +957,16 @@ final class FinancialCalculationsPhase06Tests: XCTestCase {
         XCTAssertEqual(ytd.endDay, LedgerDay(year: 2024, month: 2, day: 29))
         XCTAssertEqual(ytd.comparisonScope?.endDay, LedgerDay(year: 2023, month: 2, day: 28))
 
+        // Applying movements after the last observation is opt-in, so the default history
+        // ends on the same balance as recorded net worth.
+        var movementPolicy = gmtPolicy
+        movementPolicy.historicalMovementPolicy = .observationsAndDefensibleMovements
         let series = NetWorthCalculator.historicalNetWorthSeries(
             snapshot: snapshot,
             from: LedgerDay(year: 2026, month: 10, day: 1)!,
             through: LedgerDay(year: 2026, month: 10, day: 31)!,
             cadence: .monthEnds,
-            policy: gmtPolicy
+            policy: movementPolicy
         )
         XCTAssertEqual(series.points.count, 1)
         XCTAssertEqual(series.points[0].day, LedgerDay(year: 2026, month: 10, day: 31))
@@ -973,7 +977,7 @@ final class FinancialCalculationsPhase06Tests: XCTestCase {
             from: LedgerDay(year: 2026, month: 10, day: 10)!,
             through: LedgerDay(year: 2026, month: 10, day: 12)!,
             cadence: .daily,
-            policy: gmtPolicy
+            policy: movementPolicy
         )
         XCTAssertEqual(dailySeries.points.map(\.combinedNetWorth), [3_000, 3_000, 2_988])
     }

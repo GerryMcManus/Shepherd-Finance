@@ -16,7 +16,7 @@ struct BankCSVParser: TransactionParser {
     private struct Columns {
         let date: Int, description: Int
         let type: Int?
-        let amount: Int?, debit: Int?, credit: Int?, direction: Int?, status: Int?, account: Int?
+        let amount: Int?, debit: Int?, credit: Int?, direction: Int?, status: Int?, account: Int?, category: Int?
     }
 
     private func columns(_ header: [String]) -> Columns? {
@@ -41,7 +41,8 @@ struct BankCSVParser: TransactionParser {
               amount.isEmpty || a != nil, debit.isEmpty || out != nil, credit.isEmpty || incoming != nil,
               direction.isEmpty || flag != nil else { return nil }
         return Columns(date: d, description: m, type: find("", ["type","transaction type"]), amount: a, debit: out, credit: incoming, direction: flag,
-                       status: find("", ["posting status","status","transaction status"]), account: find("", ["account number","account id"]))
+                       status: find("", ["posting status","status","transaction status"]), account: find("", ["account number","account id"]),
+                       category: find("", ["category","transaction category"]))
     }
 
     private func money(_ raw: String) -> Decimal? {
@@ -133,7 +134,9 @@ struct BankCSVParser: TransactionParser {
                     let n = occurrences[base, default: 0]
                     occurrences[base] = n + 1
                     let id = SHA256.hash(data: Data("\(base)|\(n)".utf8)).map { String(format: "%02x", $0) }.joined()
-                    result.append(Transaction(accountID: accountID, postedAt: day, merchant: merchant, amount: amount, sourceID: id))
+                    let category = c.category.map { row[$0] } ?? ""
+                    result.append(Transaction(accountID: accountID, postedAt: day, merchant: merchant, amount: amount,
+                                              category: category.isEmpty ? nil : category, sourceID: id))
                 }
                 return result
             }

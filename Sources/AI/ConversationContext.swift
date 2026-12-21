@@ -172,20 +172,40 @@ enum ConversationScopeResolver {
             scope.constraints.append(trimmed)
         }
 
-        // 3. Detect comparison follow-ups ("Compare those", "Compare them", etc.).
-        if isComparisonRequest(lower) {
-            if let first = prior.previousPeriod, let second = prior.period {
-                scope.isComparison = true
-                scope.previousPeriod = first
-                scope.period = second
-                return (scope, nil)
+        let explicitYear = extractYear(tokens: tokens)
+        let extractedMonths = extractAllMonthPeriods(
+            tokens: tokens, explicitYear: explicitYear, fallbackYear: prior.year, now: now
+        )
+
+        // 3. A complete question names its own topic. Drop filters left over from an earlier
+        // one, and keep its dates only while the topic stays the same.
+        let topic = detectTopic(lower)
+        if let topic, !isEllipticalFollowUp(lower), !refersToPriorTurn(tokens), !isComparisonRequest(lower) {
+            scope.category = nil
+            scope.merchant = nil
+            scope.accountName = nil
+            if topic != prior.topic {
+                scope.period = nil
+                scope.previousPeriod = nil
+                scope.year = nil
             }
-            let explicitPeriods = extractAllMonthPeriods(tokens: tokens, explicitYear: extractYear(tokens: tokens), fallbackYear: prior.year, now: now)
-            if explicitPeriods.count >= 2 {
+        }
+
+        // 4. Detect comparisons, whether they name both periods or refer back to them.
+        let namedPeriods = extractedMonths.count >= 2 ? extractedMonths : relativeComparison(lower, now: now)
+        if namedPeriods.count >= 2, isComparisonRequest(lower) || namesComparison(tokens, lower) {
+            if let topic { scope.topic = topic }
+            if let category = detectCategory(lower, tokens: tokens) { scope.category = category }
+            if let accountName = detectAccount(trimmed) { scope.accountName = accountName }
+            scope.isComparison = true
+            scope.previousPeriod = namedPeriods[0]
+            scope.period = namedPeriods[1]
+            scope.year = namedPeriods[1].year
+            return (scope, nil)
+        }
+        if isComparisonRequest(lower) {
+            if prior.previousPeriod != nil, prior.period != nil {
                 scope.isComparison = true
-                scope.previousPeriod = explicitPeriods[0]
-                scope.period = explicitPeriods[1]
-                scope.year = explicitPeriods[1].year
                 return (scope, nil)
             }
             return (
@@ -196,8 +216,8 @@ enum ConversationScopeResolver {
 
         scope.isComparison = false
 
-        // 4. Extract explicit topic, category, year, and period.
-        if let topic = detectTopic(lower) {
+        // 5. Extract explicit topic, category, year, and period.
+        if let topic {
             scope.topic = topic
         }
         if let category = detectCategory(lower, tokens: tokens) {
@@ -207,21 +227,14 @@ enum ConversationScopeResolver {
             scope.accountName = accountName
         }
 
-        let explicitYear = extractYear(tokens: tokens)
         if let explicitYear {
             scope.year = explicitYear
         }
 
-        let extractedMonths = extractAllMonthPeriods(
-            tokens: tokens,
-            explicitYear: explicitYear,
-            fallbackYear: prior.year,
-            now: now
-        )
         let relativePeriod = extractedMonths.isEmpty ? extractRelativePeriod(lower, now: now) : nil
         let newPeriod = extractedMonths.last ?? relativePeriod
 
-        // 5. Dangling elliptical follow-up in a fresh thread (e.g. "And October?").
+        // 6. Dangling elliptical follow-up in a fresh thread (e.g. "And October?").
         if !hasPriorTurns && prior.isEmpty && isEllipticalFollowUp(lower) && scope.topic == nil && scope.category == nil {
             let periodLabel = newPeriod?.label ?? "that period"
             return (
@@ -231,17 +244,22 @@ enum ConversationScopeResolver {
         }
 
         if let newPeriod {
-            if let existingPeriod = prior.period, existingPeriod.label != newPeriod.label {
+            if let existingPeriod = scope.period, existingPeriod.label != newPeriod.label {
                 scope.previousPeriod = existingPeriod
             }
             scope.period = newPeriod
             scope.year = newPeriod.year
         } else if let explicitYear {
             let yearPeriod = makeYearPeriod(year: explicitYear)
-            if let existingPeriod = prior.period, existingPeriod.label != yearPeriod.label {
+            if let existingPeriod = scope.period, existingPeriod.label != yearPeriod.label {
                 scope.previousPeriod = existingPeriod
             }
             scope.period = yearPeriod
+        } else if namesOtherPeriod(tokens, lower) {
+            // The question sets dates this resolver cannot express. Never answer it with old ones.
+            scope.period = nil
+            scope.previousPeriod = nil
+            scope.year = nil
         }
 
         return (scope, nil)
@@ -263,6 +281,38 @@ enum ConversationScopeResolver {
     private static func isComparisonRequest(_ lower: String) -> Bool {
         let phrases = ["compare those", "compare them", "compare both", "compare the two", "how do those compare", "how do they compare", "difference between those"]
         return phrases.contains(where: { lower.contains($0) })
+    }
+
+    private static func namesComparison(_ tokens: [String], _ lower: String) -> Bool {
+        !Set(tokens).isDisjoint(with: ["compare", "compared", "versus", "vs", "difference", "between"])
+    }
+
+    /// Words that point back at an earlier answer, so its filters still apply.
+    private static func refersToPriorTurn(_ tokens: [String]) -> Bool {
+        !Set(tokens).isDisjoint(with: ["that", "those", "these", "them", "it", "same", "there"])
+    }
+
+    private static func namesOtherPeriod(_ tokens: [String], _ lower: String) -> Bool {
+        let words: Set<String> = ["today", "yesterday", "week", "weekend", "quarter", "ever", "recent", "recently"]
+        return !Set(tokens).isDisjoint(with: words) || lower.contains("all time")
+            || lower.range(of: #"\b(last|past|previous) (\d+|few|two|three|six|twelve)\b"#, options: .regularExpression) != nil
+    }
+
+    private static func relativeComparison(_ lower: String, now: Date) -> [ConversationPeriod] {
+        for unit in ["month", "year"] where lower.contains("this \(unit)")
+            && (lower.contains("last \(unit)") || lower.contains("previous \(unit)")) {
+            return ["last \(unit)", "this \(unit)"].compactMap { extractRelativePeriod($0, now: now) }
+        }
+        return []
+    }
+
+    /// "May I see…" and "I may…" use the verb, not the month.
+    private static func isModalMay(_ tokens: [String], at index: Int) -> Bool {
+        guard tokens[index] == "may" else { return false }
+        let subjects: Set<String> = ["i", "we", "you", "it", "they", "he", "she", "that", "there", "who", "which"]
+        let verbs: Set<String> = ["be", "have", "not", "need", "want", "also", "my"]
+        let next = index + 1 < tokens.count ? tokens[index + 1] : ""
+        return subjects.contains(next) || verbs.contains(next) || (index > 0 && subjects.contains(tokens[index - 1]))
     }
 
     private static func isEllipticalFollowUp(_ lower: String) -> Bool {
@@ -297,10 +347,10 @@ enum ConversationScopeResolver {
     }
 
     private static func detectAccount(_ text: String) -> String? {
-        for marker in ["from checking", "in checking", "checking account"] where text.lowercased().contains(marker) {
+        for marker in ["from checking", "in checking", "checking account", "checking balance", "my checking"] where text.lowercased().contains(marker) {
             return "Checking"
         }
-        for marker in ["from savings", "in savings", "savings account"] where text.lowercased().contains(marker) {
+        for marker in ["from savings", "in savings", "savings account", "savings balance", "my savings"] where text.lowercased().contains(marker) {
             return "Savings"
         }
         return nil
@@ -323,13 +373,17 @@ enum ConversationScopeResolver {
     ) -> [ConversationPeriod] {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = .gmt
-        let defaultYear = explicitYear ?? fallbackYear ?? utc.component(.year, from: now)
+        let currentYear = utc.component(.year, from: now)
+        let currentMonth = utc.component(.month, from: now)
         var periods: [ConversationPeriod] = []
         var seenMonths: Set<Int> = []
 
         for (index, token) in tokens.enumerated() {
-            guard let entry = monthMap.first(where: { $0.names.contains(token) }) else { continue }
-            var yearForMonth = defaultYear
+            guard let entry = monthMap.first(where: { $0.names.contains(token) }),
+                  !isModalMay(tokens, at: index) else { continue }
+            // Without a stated year, a month means its latest occurrence that has started.
+            let latest = entry.month > currentMonth ? currentYear - 1 : currentYear
+            var yearForMonth = explicitYear ?? min(fallbackYear ?? latest, latest)
             if index + 1 < tokens.count, tokens[index + 1].count == 4,
                let nextYear = Int(tokens[index + 1]), (2000...2099).contains(nextYear) {
                 yearForMonth = nextYear
@@ -358,7 +412,10 @@ enum ConversationScopeResolver {
             let label = monthMap.first(where: { $0.month == month })?.label ?? "Month \(month)"
             return makeMonthPeriod(year: year, month: month, monthName: label)
         }
-        if lower.contains("this year") {
+        if lower.contains("last year") || lower.contains("previous year") {
+            return makeYearPeriod(year: currentYear - 1)
+        }
+        if lower.contains("this year") || lower.contains("year to date") {
             return makeYearPeriod(year: currentYear)
         }
         return nil

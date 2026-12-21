@@ -137,7 +137,7 @@ struct DashboardView: View {
         let color: Color
         switch severity {
         case .complete:
-            text = "Complete"
+            text = "No known gaps"
             color = ShepherdPalette.inflow
         case .partial:
             text = "Partial coverage"
@@ -280,6 +280,12 @@ struct DashboardView: View {
 
             if let assets = nw.combinedAssetsTotal, let liabilities = nw.combinedLiabilitiesOwed,
                let code = nw.currencyResolution.singleKnownCode {
+                if report.movementsSinceRecordedBalances > 0 {
+                    Text("Excludes \(report.movementsSinceRecordedBalances) posted transaction(s) since your last recorded balances. Set new balances to include them.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text("Assets \(DashboardFormatting.money(assets, currencyCode: code)) · Liabilities \(DashboardFormatting.money(liabilities, currencyCode: code))")
                     .font(.caption)
                     .monospacedDigit()

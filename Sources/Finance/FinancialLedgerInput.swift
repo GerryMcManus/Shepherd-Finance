@@ -1,5 +1,26 @@
 import Foundation
 
+/// Stored in `categories.parent_group`; `LedgerCategoryRecord.role` interprets it.
+enum CategoryGroup: String, CaseIterable, Sendable {
+    case income = "Income"
+    case essential = "Essential"
+    case discretionary = "Discretionary"
+    case transfer = "Transfer"
+    case financing = "Financing"
+    case investment = "Investment"
+
+    var label: String {
+        switch self {
+        case .income: "Income"
+        case .essential: "Essential spending"
+        case .discretionary: "Other spending"
+        case .transfer: "Transfer or card payment"
+        case .financing: "Loan proceeds or principal"
+        case .investment: "Investment trade"
+        }
+    }
+}
+
 struct LedgerCategoryRecord: Equatable, Codable, Sendable {
     let id: Int64?
     let name: String
@@ -53,6 +74,15 @@ struct FinancialAccountFilter: Equatable, Codable, Sendable {
 
     static let allActive = FinancialAccountFilter(includeInactive: false)
     static let allIncludingInactive = FinancialAccountFilter(includeInactive: true)
+
+    /// Account IDs whose cash may count toward runway under this filter, or nil when unfiltered.
+    /// Filtering a view never turns invested or borrowed money into emergency cash.
+    func runwayAccountIDs(in accounts: [Account], policy: FinancialCalculationPolicy) -> Set<UUID>? {
+        guard accountIDs != nil || accountKinds != nil else { return nil }
+        return Set(accounts.filter {
+            matchesKindAndID($0) && policy.runwayEligibleAccountKinds.contains($0.kind)
+        }.map(\.id))
+    }
 
     func matchesKindAndID(_ account: Account) -> Bool {
         if let accountIDs, !accountIDs.contains(account.id) { return false }
@@ -374,11 +404,13 @@ enum TransactionClassifier {
                         )
                     }
                 case .transfer:
+                    // An imported label is not confirmation. Keep the row visible until the
+                    // user sets its category or approves a matching transfer.
                     return ClassifiedTransaction(
                         transaction: transaction,
                         accountKind: accountKind,
                         currency: currency,
-                        flowKind: .transfer,
+                        flowKind: transaction.needsReview ? .unclassified : .transfer,
                         canonicalCategory: cleanedCategory,
                         isEssential: false,
                         postedDay: postedDay
@@ -406,8 +438,8 @@ enum TransactionClassifier {
                 }
             }
 
-            // Custom category name not in defaults/table: treat negative as household expense
-            // and positive as refund within that expense category.
+            // Custom category name not in defaults/table: treat negative as household expense.
+            // An inflow could be income or a refund, so leave it unclassified instead of guessing.
             let isEssential = essentialKeys.contains(categoryKey)
             if transaction.amount < 0 {
                 return ClassifiedTransaction(
@@ -424,9 +456,9 @@ enum TransactionClassifier {
                     transaction: transaction,
                     accountKind: accountKind,
                     currency: currency,
-                    flowKind: .refund,
+                    flowKind: .unclassified,
                     canonicalCategory: cleanedCategory,
-                    isEssential: isEssential,
+                    isEssential: false,
                     postedDay: postedDay
                 )
             }

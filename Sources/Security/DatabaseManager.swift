@@ -809,11 +809,13 @@ extension DatabaseManager: ConversationStore {
 
             try db.execute(sql: """
                 UPDATE analyst_threads
-                SET updated_at = ?, resolved_scope_json = ?
+                SET updated_at = ?, resolved_scope_json = (
+                    SELECT resolved_scope_json FROM analyst_turns
+                    WHERE thread_id = analyst_threads.id ORDER BY sequence DESC LIMIT 1
+                )
                 WHERE id = ?
                 """, arguments: [
                     turn.updatedAt.timeIntervalSince1970,
-                    scopeJSON,
                     turn.threadID.uuidString
                 ])
         }
@@ -968,7 +970,8 @@ extension DatabaseManager {
                 let previousData = try encoder.encode(previous)
                 try db.execute(sql: """
                     UPDATE transactions
-                    SET postedAt = ?, merchant = ?, amount = ?, category = COALESCE(?, category),
+                    SET postedAt = ?, merchant = ?, amount = ?,
+                        category = CASE WHEN needsReview = 0 THEN category ELSE COALESCE(?, category) END,
                         memo = COALESCE(?, memo)
                     WHERE id = ?
                     """, arguments: [
@@ -1239,6 +1242,12 @@ extension DatabaseManager {
 
             switch decision {
             case .approved:
+                let legs = Set(candidate.legIDs)
+                if try Self.readTransferCandidates(db).contains(where: {
+                    $0.id != id && $0.status == .approved && !legs.isDisjoint(with: $0.legIDs)
+                }) {
+                    throw CSVError.invalid("One of these transactions already belongs to an approved transfer. Undo that approval first.")
+                }
                 if candidate.status != .approved {
                     candidate.previousOutflowIsTransfer = try currentFlag(candidate.outflowID)
                     candidate.previousSecondaryOutflowIsTransfer = try currentFlag(candidate.secondaryOutflowID)
@@ -1471,6 +1480,29 @@ extension DatabaseManager {
 // MARK: - Phase 06: Shared Financial Snapshot Bridge
 
 extension DatabaseManager {
+    /// Applies a category the user chose, which also marks the rows reviewed. Passing nil
+    /// clears the category. A group records what a new category name means.
+    func setCategory(_ name: String?, group: CategoryGroup? = nil, transactionIDs: Set<UUID>) async throws {
+        guard let writer else { throw DatabaseError.locked }
+        let label = name.map(TransactionClassifier.canonicalLabel)
+        guard label?.isEmpty != true else { throw CSVError.invalid("Enter a category name.") }
+        try await writer.write { db in
+            if let label, let group {
+                try db.execute(sql: """
+                    INSERT INTO categories (name, parent_group) VALUES (?, ?)
+                    ON CONFLICT(name) DO UPDATE SET parent_group = excluded.parent_group
+                    """, arguments: [label, group.rawValue])
+            }
+            for id in transactionIDs {
+                try db.execute(sql: "UPDATE transactions SET category = ?, needsReview = ? WHERE id = ?",
+                               arguments: [label, label == nil, id.uuidString])
+                guard db.changesCount == 1 else {
+                    throw CSVError.invalid("A selected transaction is no longer in the ledger. Refresh and try again.")
+                }
+            }
+        }
+    }
+
     func fetchCategories() async throws -> [LedgerCategoryRecord] {
         guard let writer else { throw DatabaseError.locked }
         return try await writer.read { db in

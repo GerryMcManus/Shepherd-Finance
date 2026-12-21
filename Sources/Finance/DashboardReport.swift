@@ -169,6 +169,13 @@ struct DashboardReport: Sendable {
     private let accountMap: [UUID: Account]
     private let policy: FinancialCalculationPolicy
 
+    /// Posted rows newer than the balances behind the net worth headline.
+    var movementsSinceRecordedBalances: Int {
+        overview.recordedNetWorth.accountSnapshots
+            .filter { $0.source == .observed }
+            .reduce(0) { $0 + $1.unverifiedMovementsAfterObservationCount }
+    }
+
     static func build(
         snapshot: FinancialLedgerSnapshot,
         dateOption: DashboardDateOption = .currentMonthToDate,
@@ -209,17 +216,10 @@ struct DashboardReport: Sendable {
             policy: policy,
             includeComparison: true
         )
-        let runwayAccountIDs: Set<UUID>? = switch accountOption {
-        case .account(let id): [id]
-        case .kind(let kind):
-            Set(snapshot.accounts.filter { $0.kind == kind }.map(\.id))
-        case .allActive, .allIncludingInactive:
-            nil
-        }
         let runway = RunwayCalculator.calculate(
             snapshot: snapshot,
             asOf: now,
-            eligibleAccountIDs: runwayAccountIDs,
+            eligibleAccountIDs: netWorthFilter.runwayAccountIDs(in: snapshot.accounts, policy: policy),
             policy: policy
         )
         let portfolio = PortfolioMetricsSnapshot.evaluate(

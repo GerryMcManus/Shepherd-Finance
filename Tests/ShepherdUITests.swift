@@ -231,4 +231,16 @@ final class ShepherdUITests: XCTestCase {
         coverageHost.layoutSubtreeIfNeeded()
         XCTAssertTrue(coverageHost.fittingSize.width > 0)
     }
+
+    @MainActor
+    func testCategoryEditorLaysOut() {
+        let state = AppState()
+        let account = Account(name: "A", institution: "Bank", kind: .checking, balance: 0)
+        let rows: [LedgerRow] = [LedgerRow(accountID: account.id, postedAt: Date(), merchant: "Shop", amount: -5),
+                    LedgerRow(accountID: account.id, postedAt: Date(), merchant: "shop", amount: -6)]
+        state.accounts = [account]
+        state.transactions = rows
+        let view = NSHostingView(rootView: CategoryEditorView(edit: CategoryEdit(transactionIDs: [rows[0].id])).environmentObject(state))
+        XCTAssertGreaterThan(view.fittingSize.height, 150)
+    }
 }

@@ -152,8 +152,17 @@ enum BalanceReconciliationEngine {
         account: Account,
         observations: [BalanceObservation],
         postedTransactions: [Transaction],
-        pendingTransactions: [PendingTransaction]
+        pendingTransactions: [PendingTransaction],
+        calendar: Calendar = .current
     ) -> BalanceReconciliationReport {
+        // Compare ledger days, not instants. Imported rows sit at midnight UTC, so a balance
+        // saved in the evening would otherwise absorb the next day's postings.
+        func day(_ date: Date) -> LedgerDay { LedgerCalendar.ledgerDay(for: date, calendar: calendar) }
+        func isAfter(_ tx: Transaction, _ observation: BalanceObservation) -> Bool {
+            observation.cutoffBoundary == .endOfDay
+                ? day(tx.postedAt) > day(observation.effectiveDate)
+                : day(tx.postedAt) >= day(observation.effectiveDate)
+        }
         let sortedObs = observations
             .filter { $0.accountID == account.id }
             .sorted {
@@ -186,23 +195,7 @@ enum BalanceReconciliationEngine {
                     warnings.append("Currency mismatch between observations (\(opening.currency) vs \(closing.currency)).")
                 }
 
-                let inInterval = accountTx.filter { tx in
-                    let afterOpening: Bool
-                    switch opening.cutoffBoundary {
-                    case .endOfDay:
-                        afterOpening = tx.postedAt > opening.effectiveDate
-                    case .startOfDay:
-                        afterOpening = tx.postedAt >= opening.effectiveDate
-                    }
-                    let beforeClosing: Bool
-                    switch closing.cutoffBoundary {
-                    case .endOfDay:
-                        beforeClosing = tx.postedAt <= closing.effectiveDate
-                    case .startOfDay:
-                        beforeClosing = tx.postedAt < closing.effectiveDate
-                    }
-                    return afterOpening && beforeClosing
-                }
+                let inInterval = accountTx.filter { isAfter($0, opening) && !isAfter($0, closing) }
 
                 let intervalPending = accountPending.filter { p in
                     p.day >= opening.effectiveDate && p.day <= closing.effectiveDate
@@ -277,12 +270,8 @@ enum BalanceReconciliationEngine {
         let beforeOpening: [Transaction]
         let afterClosing: [Transaction]
         if let first = sortedObs.first, let last = sortedObs.last {
-            beforeOpening = accountTx.filter { tx in
-                first.cutoffBoundary == .endOfDay ? tx.postedAt <= first.effectiveDate : tx.postedAt < first.effectiveDate
-            }
-            afterClosing = accountTx.filter { tx in
-                last.cutoffBoundary == .endOfDay ? tx.postedAt > last.effectiveDate : tx.postedAt >= last.effectiveDate
-            }
+            beforeOpening = accountTx.filter { !isAfter($0, first) }
+            afterClosing = accountTx.filter { isAfter($0, last) }
             if !beforeOpening.isEmpty {
                 notes.append("\(beforeOpening.count) posted transaction(s) precede the earliest balance observation.")
             }
@@ -369,6 +358,10 @@ struct TransferCandidate: Identifiable, Equatable, Sendable {
     var previousInflowIsTransfer: Bool?
     var decidedAt: Date?
     var createdAt: Date
+
+    /// Still needs a decision. Pairs already flagged on both legs do not.
+    var isOpen: Bool { status == .pendingReview && requiresReview }
+    var legIDs: [UUID] { [outflowID, secondaryOutflowID, inflowID].compactMap { $0 } }
 }
 
 struct TransferDetectionReport: Equatable, Sendable {
@@ -614,19 +607,23 @@ enum TransferCandidateDetector {
 
         // Preserve any orphaned historical decisions whose transactions still exist.
         let activeKeys = Set(results.map { pairKey(outflowID: $0.outflowID, secondaryOutflowID: $0.secondaryOutflowID, inflowID: $0.inflowID) })
-        for (key, candidate) in existingByPair where !activeKeys.contains(key) {
+        for (key, candidate) in existingByPair where !activeKeys.contains(key) && candidate.status != .pendingReview {
             let outOk = candidate.outflowID.map { txMap[$0] != nil } ?? true
             let secOk = candidate.secondaryOutflowID.map { txMap[$0] != nil } ?? true
             let inOk = candidate.inflowID.map { txMap[$0] != nil } ?? true
             if outOk && secOk && inOk { results.append(candidate) }
         }
 
-        return results.sorted { $0.createdAt > $1.createdAt }
+        // A leg belongs to one approved transfer. Competing pairs return if that approval is undone.
+        let settled = Set(results.filter { $0.status == .approved }.flatMap(\.legIDs))
+        return results
+            .filter { $0.status != .pendingReview || settled.isDisjoint(with: $0.legIDs) }
+            .sorted { $0.createdAt > $1.createdAt }
     }
 
     static func summarizeUnresolved(candidates: [TransferCandidate], transactions: [Transaction]) -> TransferDetectionReport {
         let txMap = Dictionary(uniqueKeysWithValues: transactions.map { ($0.id, $0) })
-        let pending = candidates.filter { $0.status == .pendingReview }
+        let pending = candidates.filter(\.isOpen)
         var seenOut: Set<UUID> = []
         var seenIn: Set<UUID> = []
         var outImpact: Decimal = 0

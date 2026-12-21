@@ -11,7 +11,7 @@
 | View | What you can do |
 | --- | --- |
 | Dashboard | Filter by date preset, custom range, or account to inspect recorded and historical net worth, monthly income vs. expenses, category drill-downs, savings rate, emergency runway, transfers, pending items, and balance exceptions. Set a checking or savings balance manually. |
-| Transactions | Import bank and brokerage CSV files. Search by merchant or category. |
+| Transactions | Import bank and brokerage CSV files. Search by merchant or category. Select rows and choose **Set category…** to classify them. |
 | Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. |
 | Analyst | Choose an installed local model, get a plain-English answer and expand the underlying data or read-only SQL. |
 | Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. |
@@ -27,6 +27,14 @@ Pure Swift financial calculation services (`Sources/Finance/`) provide determini
 - **Savings rate and runway**: Operating savings rate divides operating surplus by positive external income (preserving negative savings rates and marking nonpositive income or insufficient coverage unavailable). Emergency runway defaults to eligible active checking and savings balances divided by the 3-month average of net essential expenses over complete prior calendar months, explaining missing history, unknown essentials, or nonpositive denominators.
 
 > **Dashboard integration:** `Dashboard` reads directly from `DashboardReport` and `FinancialMetricsService` so every metric, chart, coverage pill, and drill-down transaction list reflects the same deterministic calculations. Ask Shepherd SQL tool routing remains in the upcoming verified tools phase.
+
+### Categories
+
+Income, expenses, savings rate and runway count categorized transactions only. Bank and posted activity imports keep the category column when the CSV has one. For everything else, select rows in Transactions or in a dashboard drill-down and choose **Set category…**. You can include unreviewed rows from the same merchant, and choose how a new category counts. Setting a category marks the rows reviewed. Replacing a row during a later import keeps a category you reviewed.
+
+An imported transfer or card payment label is not treated as confirmation, so those rows stay unclassified until you set the category or approve the match in Reconcile. An inflow with an unrecognized category also stays unclassified. Rows imported before categories were read need to be classified in the app, because importing the same file again skips them as duplicates.
+
+Recorded net worth and its chart hold the latest recorded balance. The dashboard shows how many later transactions are not included. Filtering to retirement, brokerage, card or loan accounts does not count them as emergency cash.
 
 ## Optional Gmail connection
 

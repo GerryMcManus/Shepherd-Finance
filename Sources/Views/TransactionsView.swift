@@ -16,6 +16,8 @@ struct TransactionsView: View {
     @State private var showingReconciliation = false
     @State private var showingImport = false
     @State private var inboxSelection: URL?
+    @State private var selected = Set<UUID>()
+    @State private var categorizing: CategoryEdit?
 
     private var filtered: [Transaction] {
         guard !query.isEmpty else { return state.transactions }
@@ -33,7 +35,7 @@ struct TransactionsView: View {
                     else { Task { state.notice = await state.syncTransactions() } }
                 }.disabled(state.syncingMail)
                 if !state.accounts.isEmpty {
-                    let pendingTransfers = state.transferCandidates.filter { $0.status == .pendingReview }.count
+                    let pendingTransfers = state.transferCandidates.filter(\.isOpen).count
                     Button(pendingTransfers > 0 ? "Reconcile (\(pendingTransfers))" : "Reconcile") {
                         showingReconciliation = true
                     }
@@ -57,6 +59,10 @@ struct TransactionsView: View {
                 HStack {
                     searchField
                     Spacer()
+                    let visible = selected.intersection(results.map(\.id))
+                    Button("Set category…") { categorizing = CategoryEdit(transactionIDs: visible) }
+                        .disabled(visible.isEmpty)
+                        .help("Select one or more transactions first")
                     Text(results.count == 1 ? "1 transaction" : "\(results.count) transactions")
                         .monospacedDigit()
                         .foregroundStyle(ShepherdPalette.secondary)
@@ -72,6 +78,7 @@ struct TransactionsView: View {
             }
         }
         .padding(26)
+        .sheet(item: $categorizing) { CategoryEditorView(edit: $0) }
         .sheet(isPresented: $syncSetup) { TransactionSyncView() }
         .sheet(isPresented: $showingPending) { PendingView() }
         .sheet(isPresented: $showingReconciliation) { ReconciliationView() }
@@ -105,7 +112,7 @@ struct TransactionsView: View {
     }
 
     private func transactionTable(_ results: [Transaction]) -> some View {
-        Table(results) {
+        Table(results, selection: $selected) {
             TableColumn("Date") { item in
                 Text(item.postedAt, format: .dateTime.month(.abbreviated).day().year())
                     .environment(\.timeZone, .gmt)
@@ -135,6 +142,9 @@ struct TransactionsView: View {
                     .lineLimit(1).minimumScaleFactor(0.75)
             }
             .width(min: 89, ideal: 105, max: 136)
+        }
+        .contextMenu(forSelectionType: UUID.self) { ids in
+            Button("Set category…") { categorizing = CategoryEdit(transactionIDs: ids) }.disabled(ids.isEmpty)
         }
         .scrollContentBackground(.hidden)
         .alternatingRowBackgrounds(.disabled)

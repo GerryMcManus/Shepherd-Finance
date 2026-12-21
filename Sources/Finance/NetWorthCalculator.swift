@@ -262,7 +262,8 @@ enum NetWorthCalculator {
                 account: account,
                 observations: obsList,
                 postedTransactions: txByAccount[account.id] ?? [],
-                pendingTransactions: []
+                pendingTransactions: [],
+                calendar: policy.calendar
             )
             var map: [IntervalKey: Decimal] = [:]
             for interval in report.intervals {
@@ -750,7 +751,12 @@ enum NetWorthCalculator {
             hasIntervalDiscrepancy = false
         }
 
-        if policy.historicalMovementPolicy == .observationsAndDefensibleMovements
+        let mayApplyMovements = switch policy.historicalMovementPolicy {
+        case .reconciledIntervalsOnly: nextObs != nil
+        case .observationsAndDefensibleMovements: true
+        case .observationsCarryForwardOnly: false
+        }
+        if mayApplyMovements
             && !isInvestmentAccount
             && !hasIntervalDiscrepancy
             && !intervening.isEmpty {

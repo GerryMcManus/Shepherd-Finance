@@ -48,6 +48,7 @@ struct ReconciliationView: View {
         .disabled(busy)
         .onAppear {
             if selectedAccountID == nil { selectedAccountID = state.accounts.first?.id }
+            useDefaultSign(for: selectedAccount)
         }
         .alert(item: $rollbackCandidate) { batch in
             Alert(
@@ -163,9 +164,7 @@ struct ReconciliationView: View {
                         }
                     }
                     .onChange(of: selectedAccountID) { _, newValue in
-                        if let acc = state.accounts.first(where: { $0.id == newValue }) {
-                            debtConvention = (acc.kind == .creditCard || acc.kind == .loan) ? .positiveMeansDebt : .signed
-                        }
+                        useDefaultSign(for: state.accounts.first { $0.id == newValue })
                     }
                     Spacer()
                     Text("Current: \(account.balance.currency)")
@@ -321,6 +320,11 @@ struct ReconciliationView: View {
                 }
             }
         }
+    }
+
+    private func useDefaultSign(for account: Account?) {
+        guard let account else { return }
+        debtConvention = (account.kind == .creditCard || account.kind == .loan) ? .positiveMeansDebt : .signed
     }
 
     private func saveObservation(for account: Account) {

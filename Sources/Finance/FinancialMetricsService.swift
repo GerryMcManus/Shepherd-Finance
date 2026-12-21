@@ -138,7 +138,7 @@ enum FinancialMetricsService {
         let runway = RunwayCalculator.calculate(
             snapshot: snapshot,
             asOf: now,
-            eligibleAccountIDs: runwayAccountIDs ?? accountFilter.accountIDs,
+            eligibleAccountIDs: runwayAccountIDs ?? accountFilter.runwayAccountIDs(in: snapshot.accounts, policy: policy),
             monthsOverride: runwayMonthsOverride,
             policy: policy
         )

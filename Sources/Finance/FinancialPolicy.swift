@@ -172,6 +172,9 @@ enum UnclassifiedPolicy: String, Codable, CaseIterable, Sendable {
 }
 
 enum HistoricalMovementPolicy: String, Codable, CaseIterable, Sendable {
+    /// Apply posted movements only inside a reconciled interval between two observations.
+    /// After the latest observation, carry it forward so history ends on the recorded balance.
+    case reconciledIntervalsOnly
     /// Between dated observations, apply posted movements when the interval has no known
     /// reconciliation discrepancy (or after the latest observation for non-investment accounts
     /// with an explicit unverified warning), and carry forward otherwise.
@@ -261,7 +264,7 @@ struct FinancialCalculationPolicy: Equatable, Codable, Sendable {
         pendingStaleDays: Int = 14,
         allowCurrentAccountBalanceFallback: Bool = true,
         unclassifiedPolicy: UnclassifiedPolicy = .excludeFromClassifiedTotals,
-        historicalMovementPolicy: HistoricalMovementPolicy = .observationsAndDefensibleMovements,
+        historicalMovementPolicy: HistoricalMovementPolicy = .reconciledIntervalsOnly,
         categoryRoles: [String: CategoryRole] = FinancialCalculationPolicy.defaultCategoryRoles,
         essentialCategories: Set<String> = FinancialCalculationPolicy.defaultEssentialCategories,
         runwayEligibleAccountKinds: Set<AccountKind> = [.checking, .savings],
@@ -299,9 +302,16 @@ struct FinancialCalculationPolicy: Equatable, Codable, Sendable {
         let incomeKeys = [
             "income", "external income", "salary", "payroll", "wages",
             "paycheck", "bonus", "freelance", "consulting", "interest",
-            "interest income", "dividend income", "cashback", "other income"
+            "interest income", "dividend income", "cashback", "other income",
+            "direct deposit", "paychecks"
         ]
         for key in incomeKeys { map[key] = .income }
+
+        let transferKeys = [
+            "transfer", "transfers", "internal transfer", "account transfer",
+            "card payment", "credit card payment", "credit card payments"
+        ]
+        for key in transferKeys { map[key] = .transfer }
 
         let financingKeys = [
             "loan proceeds", "loan principal", "principal", "mortgage principal",
@@ -353,12 +363,12 @@ struct FinancialCalculationPolicy: Equatable, Codable, Sendable {
         ),
         PolicyDecision(
             topic: "Recorded vs historical balances",
-            choice: "Prefer latest BalanceObservation <= asOf; allow Account.balance fallback only at current asOf with unverified warning; never project today's balance backward.",
+            choice: "Prefer latest BalanceObservation <= asOf; allow Account.balance fallback only at current asOf with unverified warning; never project today's balance backward. After the latest observation, both views hold that balance and report later postings separately.",
             rationale: "Keeps historical net worth grounded strictly in dated observations and reconciled movement history."
         ),
         PolicyDecision(
             topic: "Unclassified transactions",
-            choice: "Exclude unclassified flows from classified income/expenses by default and report them separately (opt-in policy available for uncategorized outflows).",
+            choice: "Exclude unclassified flows from classified income/expenses by default and report them separately (opt-in policy available for uncategorized outflows). Unreviewed rows labeled as transfers and inflows with an unrecognized category are also unclassified.",
             rationale: "Avoids mistaking uncategorized transfers, loan proceeds, or repayments for ordinary income or spending."
         ),
         PolicyDecision(

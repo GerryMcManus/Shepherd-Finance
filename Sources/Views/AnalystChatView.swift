@@ -393,6 +393,8 @@ final class AnalystSession {
 
         await refreshLedgerRevision()
         guard activeRequest == request, !Task.isCancelled else { return }
+        // A ledger change while the model works must leave this answer marked stale.
+        let answeredRevision = currentLedgerRevision
 
         let budget = historyBudgetOverride ?? ConversationContextBuilder.defaultHistoryBudget(contextTokens: requestSettings.contextTokens)
         let promptContext = ConversationContextBuilder.build(
@@ -430,7 +432,7 @@ final class AnalystSession {
                 edited.rows = output.rows
                 edited.truncated = output.truncated
                 edited.scope = output.resolvedScope
-                edited.ledgerRevision = currentLedgerRevision
+                edited.ledgerRevision = answeredRevision
                 edited.elapsedMilliseconds = elapsedMs
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -450,7 +452,7 @@ final class AnalystSession {
                     rows: output.rows,
                     truncated: output.truncated,
                     scope: output.resolvedScope,
-                    ledgerRevision: currentLedgerRevision,
+                    ledgerRevision: answeredRevision,
                     elapsedMilliseconds: elapsedMs,
                     createdAt: now,
                     updatedAt: now
@@ -459,7 +461,8 @@ final class AnalystSession {
                 updatedTurn = freshTurn
             }
 
-            try? await persistTurn(updatedTurn, thread: targetThread, scope: output.resolvedScope, updatedAt: now)
+            // Retrying an older turn must not replace the scope of the latest one.
+            try? await persistTurn(updatedTurn, thread: targetThread, scope: turns.last?.scope, updatedAt: now)
             guard activeRequest == request,
                   !Task.isCancelled,
                   !deletedThreadIDs.contains(targetThread.id),
@@ -490,7 +493,7 @@ final class AnalystSession {
                 edited.sql = ""
                 edited.rows = []
                 edited.truncated = false
-                edited.ledgerRevision = currentLedgerRevision
+                edited.ledgerRevision = answeredRevision
                 edited.updatedAt = now
                 turns[existingIndex] = edited
                 failedTurn = edited
@@ -509,7 +512,7 @@ final class AnalystSession {
                     rows: [],
                     truncated: false,
                     scope: targetThread.scope,
-                    ledgerRevision: currentLedgerRevision,
+                    ledgerRevision: answeredRevision,
                     elapsedMilliseconds: nil,
                     createdAt: now,
                     updatedAt: now

@@ -4,10 +4,17 @@ struct DashboardDrillDownSheet: View {
     @Environment(\.dismiss) private var dismiss
     let result: DashboardDrillDownResult
     let onJumpToTransactions: (String) -> Void
+    @State private var selected = Set<UUID>()
+    @State private var categorizing: CategoryEdit?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             PageHeader(title: result.title) {
+                let visible = selected.intersection(result.rows.map(\.id))
+                Button("Set category…") { categorizing = CategoryEdit(transactionIDs: visible) }
+                    .buttonStyle(.bordered)
+                    .disabled(visible.isEmpty)
+                    .help("Select one or more transactions first")
                 if let query = result.suggestedSearchQuery {
                     Button("Open in Transactions") {
                         onJumpToTransactions(query)
@@ -38,7 +45,7 @@ struct DashboardDrillDownSheet: View {
                     description: Text("Try widening the date range or switching the account filter.")
                 )
             } else {
-                List(result.rows) { row in
+                List(result.rows, selection: $selected) { row in
                     HStack(spacing: 12) {
                         Text(row.postedDay.isoString)
                             .font(.caption.monospacedDigit())
@@ -62,6 +69,7 @@ struct DashboardDrillDownSheet: View {
         }
         .padding(22)
         .frame(minWidth: 620, minHeight: 460)
+        .sheet(item: $categorizing) { CategoryEditorView(edit: $0) }
     }
 }
 
