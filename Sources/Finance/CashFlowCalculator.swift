@@ -107,6 +107,20 @@ struct PeriodComparisonMetricDelta: Equatable, Codable, Sendable {
     let difference: Decimal
     let percentChange: Decimal?
     let baselineZeroExplanation: String?
+
+    static func between(
+        current: Decimal, baseline: Decimal, metricName: String, baselineLabel: String
+    ) -> PeriodComparisonMetricDelta {
+        let difference = FinancialRounding.normalizedZero(current - baseline)
+        return PeriodComparisonMetricDelta(
+            current: current,
+            baseline: baseline,
+            difference: difference,
+            percentChange: baseline == 0 ? nil : FinancialRounding.normalizedZero((difference / abs(baseline)) * 100),
+            baselineZeroExplanation: baseline == 0
+                ? "Baseline \(metricName) in \(baselineLabel) is 0; percentage change is unavailable." : nil
+        )
+    }
 }
 
 struct CashFlowComparisonResult: Equatable, Codable, Sendable {
@@ -128,6 +142,24 @@ struct CashFlowResult: Equatable, Codable, Sendable {
 }
 
 enum CashFlowCalculator {
+    static func baselineScope(_ comparison: LedgerComparisonScope, timeZoneIdentifier: String) -> LedgerDateScope {
+        LedgerDateScope(
+            preset: .custom(start: comparison.startDay, end: comparison.endDay),
+            startDay: comparison.startDay,
+            endDay: comparison.endDay,
+            localStart: comparison.localStart,
+            localExclusiveEnd: comparison.localExclusiveEnd,
+            timeZoneIdentifier: timeZoneIdentifier,
+            isPartial: comparison.isPartialElapsed,
+            elapsedDays: comparison.dayCount,
+            totalPeriodDays: comparison.dayCount,
+            label: comparison.label,
+            comparisonScope: nil,
+            isValid: true,
+            validationMessage: nil
+        )
+    }
+
     static func calculate(
         snapshot: FinancialLedgerSnapshot,
         preset: LedgerDatePreset = .currentMonthToDate,
@@ -370,21 +402,7 @@ enum CashFlowCalculator {
 
         let comparison: CashFlowComparisonResult?
         if includeComparison, let compScope = scope.comparisonScope {
-            let baselineDateScope = LedgerDateScope(
-                preset: .custom(start: compScope.startDay, end: compScope.endDay),
-                startDay: compScope.startDay,
-                endDay: compScope.endDay,
-                localStart: compScope.localStart,
-                localExclusiveEnd: compScope.localExclusiveEnd,
-                timeZoneIdentifier: scope.timeZoneIdentifier,
-                isPartial: compScope.isPartialElapsed,
-                elapsedDays: compScope.dayCount,
-                totalPeriodDays: compScope.dayCount,
-                label: compScope.label,
-                comparisonScope: nil,
-                isValid: true,
-                validationMessage: nil
-            )
+            let baselineDateScope = baselineScope(compScope, timeZoneIdentifier: scope.timeZoneIdentifier)
             let baselineResult = calculate(
                 snapshot: snapshot,
                 scope: baselineDateScope,
@@ -757,33 +775,12 @@ enum CashFlowCalculator {
             )
         }
 
-        func delta(current cur: Decimal, baseline base: Decimal, metricName: String) -> PeriodComparisonMetricDelta {
-            let diff = FinancialRounding.normalizedZero(cur - base)
-            if base == 0 {
-                return PeriodComparisonMetricDelta(
-                    current: cur,
-                    baseline: base,
-                    difference: diff,
-                    percentChange: nil,
-                    baselineZeroExplanation: "Baseline \(metricName) in \(comparisonScope.label) is 0; percentage change is unavailable."
-                )
-            }
-            let pct = FinancialRounding.normalizedZero((diff / abs(base)) * 100)
-            return PeriodComparisonMetricDelta(
-                current: cur,
-                baseline: base,
-                difference: diff,
-                percentChange: pct,
-                baselineZeroExplanation: nil
-            )
-        }
-
         return CashFlowComparisonResult(
             comparisonScope: comparisonScope,
             currency: current.currency,
-            income: delta(current: current.income, baseline: baseline.income, metricName: "income"),
-            netExpenses: delta(current: current.netExpenses, baseline: baseline.netExpenses, metricName: "net expenses"),
-            operatingSurplus: delta(current: current.operatingSurplus, baseline: baseline.operatingSurplus, metricName: "operating surplus"),
+            income: .between(current: current.income, baseline: baseline.income, metricName: "income", baselineLabel: comparisonScope.label),
+            netExpenses: .between(current: current.netExpenses, baseline: baseline.netExpenses, metricName: "net expenses", baselineLabel: comparisonScope.label),
+            operatingSurplus: .between(current: current.operatingSurplus, baseline: baseline.operatingSurplus, metricName: "operating surplus", baselineLabel: comparisonScope.label),
             warnings: warnings
         )
     }

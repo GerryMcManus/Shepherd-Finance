@@ -11,6 +11,11 @@ final class AnalystSession {
     private let store: (any ConversationStore)?
     private let clock: @Sendable () -> Date
     private let historyBudgetOverride: Int?
+    private let executeReview: SQLAnalystService.Execute
+    private let toolbox: FinancialToolbox?
+    private let reviewGate: ReviewGate
+    /// The one review waiting for an answer. It is kept in memory only.
+    private(set) var pendingReview: (turnID: UUID, request: ReviewRequest)?
 
     private(set) var models: [String] = []
     private(set) var selectedModel: String
@@ -47,8 +52,13 @@ final class AnalystSession {
         execute: @escaping SQLAnalystService.Execute = SQLAnalystService.readLedger,
         store: (any ConversationStore)? = DatabaseManager.shared,
         clock: @escaping @Sendable () -> Date = { Date() },
-        historyBudgetOverride: Int? = nil
+        historyBudgetOverride: Int? = nil,
+        toolbox: FinancialToolbox? = nil,
+        executeReview: @escaping SQLAnalystService.Execute = SQLAnalystService.readLedgerForReview
     ) {
+        self.toolbox = toolbox
+        self.executeReview = executeReview
+        reviewGate = ReviewGate(clock: clock)
         self.provider = provider
         self.defaults = defaults
         self.execute = execute
@@ -158,8 +168,14 @@ final class AnalystSession {
         turn.isStale(currentRevision: currentLedgerRevision)
     }
 
+    private func endReview() {
+        reviewGate.end()
+        pendingReview = nil
+    }
+
     func newThread() {
         if working { stop() }
+        endReview()
         activeThreadID = nil
         turns = []
         answer = ""
@@ -173,6 +189,7 @@ final class AnalystSession {
     func selectThread(_ id: UUID) async {
         guard !deletedThreadIDs.contains(id) else { return }
         if activeThreadID != id, working { stop() }
+        if activeThreadID != id { endReview() }
         activeThreadID = id
         await refreshLedgerRevision()
         if let store, let loaded = try? await store.fetchConversationTurns(threadID: id) {
@@ -203,8 +220,9 @@ final class AnalystSession {
 
     func deleteThread(_ id: UUID) async {
         deletedThreadIDs.insert(id)
-        if activeThreadID == id, working {
-            stop()
+        if activeThreadID == id {
+            if working { stop() }
+            endReview()
         }
         inMemoryThreads.removeAll { $0.id == id }
         inMemoryTurns.removeValue(forKey: id)
@@ -325,11 +343,68 @@ final class AnalystSession {
         )
     }
 
+    // MARK: - Full review consent
+
+    func canDecideReview(for turn: ConversationTurn) -> Bool {
+        pendingReview?.turnID == turn.id && !working
+    }
+
+    /// Runs the one review the user just approved. Only its button calls this.
+    func approveReview() async {
+        guard !working, modelNotice == nil, let pending = pendingReview,
+              let turn = turns.first(where: { $0.id == pending.turnID }) else { return }
+        endReview()
+        do {
+            let authorization = try reviewGate.approve(pending.request)
+            await runTurn(questionText: turn.question, retryTurnID: turn.id, clearDraftOnSuccess: false, access: .review(authorization))
+        } catch {
+            await settleReview(turn, status: .cancelled, answer: "This request expired before you decided. Nothing was read. Choose Retry to be asked again.")
+        }
+    }
+
+    func useOverviewInstead() async {
+        guard !working, modelNotice == nil, let pending = pendingReview,
+              let turn = turns.first(where: { $0.id == pending.turnID }) else { return }
+        endReview()
+        await runTurn(questionText: turn.question, retryTurnID: turn.id, clearDraftOnSuccess: false, access: .overviewOnly)
+    }
+
+    func cancelReview() async {
+        guard !working, let pending = pendingReview,
+              let turn = turns.first(where: { $0.id == pending.turnID }) else { return }
+        endReview()
+        await settleReview(turn, status: .cancelled, answer: "Review cancelled. No review was run.")
+    }
+
+    func beginReviewAction(_ action: @escaping @MainActor (AnalystSession) async -> Void) {
+        guard activeTask == nil, !working else { return }
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            await action(self)
+        }
+    }
+
+    private func settleReview(_ turn: ConversationTurn, status: TurnStatus, answer text: String) async {
+        // No request ran, so there is no request cleanup to do this.
+        defer { activeTask = nil }
+        guard let thread = activeThread, let index = turns.firstIndex(where: { $0.id == turn.id }) else { return }
+        turns[index].status = status
+        turns[index].answer = text
+        turns[index].updatedAt = clock()
+        answer = text
+        let previous = turns.last(where: { $0.status == .completed || $0.status == .clarification })?.scope
+        try? await persistTurn(turns[index], thread: thread, scope: previous, updatedAt: turns[index].updatedAt)
+    }
+
     private func runTurn(
         questionText: String,
         retryTurnID: UUID?,
-        clearDraftOnSuccess: Bool
+        clearDraftOnSuccess: Bool,
+        access: AnalystAccess = .ordinary
     ) async {
+        // A new question or a retry never inherits an earlier approval.
+        pendingReview = nil
+        if case .review = access {} else { reviewGate.end() }
         idleUnloadTask?.cancel(); idleUnloadTask = nil
 
         let request = UUID()
@@ -381,6 +456,7 @@ final class AnalystSession {
         answer = ""
         let continuousClock = ContinuousClock(); let start = continuousClock.now
         defer {
+            if case .review(let authorization) = access { authorization.end() }
             if activeRequest == request {
                 elapsed = start.duration(to: continuousClock.now)
                 startedAt = nil
@@ -402,13 +478,14 @@ final class AnalystSession {
             turns: priorTurns,
             priorScope: priorScope,
             historyBudgetCharacters: budget,
-            now: clock()
+            now: resolverNow
         )
 
-        let service = SQLAnalystService(provider: provider, model: turnModel, settings: requestSettings, execute: execute)
+        let service = SQLAnalystService(provider: provider, model: turnModel, settings: requestSettings, mode: turnMode,
+                                        toolbox: toolbox, execute: execute, executeReview: executeReview)
 
         do {
-            let output = try await service.answerTurn(question: questionText, context: promptContext) { [weak self] update in
+            let output = try await service.answerTurn(question: questionText, context: promptContext, access: access) { [weak self] update in
                 await self?.record(progress: update, for: request)
             }
             guard activeRequest == request,
@@ -432,7 +509,8 @@ final class AnalystSession {
                 edited.rows = output.rows
                 edited.truncated = output.truncated
                 edited.scope = output.resolvedScope
-                edited.ledgerRevision = answeredRevision
+                edited.ledgerRevision = output.ledgerRevision ?? answeredRevision
+                edited.evidence = output.evidence
                 edited.elapsedMilliseconds = elapsedMs
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -452,14 +530,17 @@ final class AnalystSession {
                     rows: output.rows,
                     truncated: output.truncated,
                     scope: output.resolvedScope,
-                    ledgerRevision: answeredRevision,
+                    ledgerRevision: output.ledgerRevision ?? answeredRevision,
                     elapsedMilliseconds: elapsedMs,
                     createdAt: now,
-                    updatedAt: now
+                    updatedAt: now,
+                    evidence: output.evidence
                 )
                 turns.append(freshTurn)
                 updatedTurn = freshTurn
             }
+
+            pendingReview = output.reviewRequest.map { (updatedTurn.id, $0) }
 
             // Retrying an older turn must not replace the scope of the latest one.
             try? await persistTurn(updatedTurn, thread: targetThread, scope: turns.last?.scope, updatedAt: now)
@@ -493,6 +574,7 @@ final class AnalystSession {
                 edited.sql = ""
                 edited.rows = []
                 edited.truncated = false
+                edited.evidence = []
                 edited.ledgerRevision = answeredRevision
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -528,6 +610,12 @@ final class AnalystSession {
         }
     }
 
+    /// “This month” in chat must be the dashboard's month, even late in the evening.
+    private var resolverNow: Date {
+        guard let toolbox else { return clock() }
+        return LedgerDay(from: toolbox.clock(), in: toolbox.policy.calendar).startOfDay(in: LedgerCalendar.gmt)
+    }
+
     private func persistTurn(
         _ turn: ConversationTurn,
         thread: ConversationThread,
@@ -559,6 +647,7 @@ final class AnalystSession {
     func stop() {
         guard let request = activeRequest else { return }
         let currentID = activeThreadID
+        endReview()
         activeRequest = nil
         activeTask?.cancel(); activeTask = nil
         startedAt = nil
@@ -612,9 +701,10 @@ struct AnalystChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let examples = [
+        "How much did I spend this month?",
+        "Why did my spending go up from last month?",
         "Which merchants did I spend the most with in the past 30 days?",
-        "What is the balance of each account?",
-        "Which holdings have the highest current value?"
+        "What is the balance of each account?"
     ]
 
     var body: some View {
@@ -743,7 +833,7 @@ struct AnalystChatView: View {
                 Text("Ask Shepherd")
                     .font(.system(size: 32, weight: .semibold, design: .serif))
                     .accessibilityAddTraits(.isHeader)
-                Text("Ask about your transactions, balances, or holdings. Conversations are saved locally in encrypted storage.")
+                Text("Ask about your spending, balances or investments. Shepherd does the math, and conversations stay encrypted on this Mac.")
                     .foregroundStyle(ShepherdPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -901,7 +991,7 @@ struct AnalystChatView: View {
                 .focused($typing)
                 .disabled(session.working)
             HStack(spacing: 8) {
-                Label(session.progress?.label ?? "Read-only query", systemImage: "lock")
+                Label(session.progress?.label ?? "Read-only", systemImage: "lock")
                     .font(.subheadline)
                     .foregroundStyle(ShepherdPalette.secondary)
                 Spacer()
@@ -998,21 +1088,38 @@ struct AnalystChatView: View {
                     .foregroundStyle(.orange)
             }
 
-            Text(turn.answer)
-                .textSelection(.enabled)
+            if turn.status == .reviewRequired {
+                reviewRequest(turn)
+            } else {
+                Text(turn.answer)
+                    .textSelection(.enabled)
+            }
+
+            if !turn.evidence.isEmpty {
+                Divider()
+                ToolEvidenceView(evidence: turn.evidence)
+            } else if turn.status == .completed, !turn.sql.isEmpty {
+                Label("Custom read. This total may differ from your dashboard.", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(ShepherdPalette.secondary)
+            }
 
             if !turn.rows.isEmpty {
                 Divider()
                 DisclosureGroup(turn.truncated ? "View data (\(turn.rows.count) · partial)" : "View data (\(turn.rows.count))") {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(turn.rows.indices, id: \.self) { index in
-                            let row = turn.rows[index]
-                            Text(row.keys.sorted().map { "\($0): \(row[$0] ?? "")" }.joined(separator: ", "))
-                                .font(.callout)
-                                .textSelection(.enabled)
+                    if turn.evidence.isEmpty {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(turn.rows.indices, id: \.self) { index in
+                                let row = turn.rows[index]
+                                Text(row.keys.sorted().map { "\($0): \(row[$0] ?? "")" }.joined(separator: ", "))
+                                    .font(.callout)
+                                    .textSelection(.enabled)
+                            }
                         }
+                        .padding(.top, 8)
+                    } else {
+                        ToolRowsView(rows: turn.rows).padding(.top, 8)
                     }
-                    .padding(.top, 8)
                 }
             }
             if !turn.sql.isEmpty {
@@ -1029,12 +1136,30 @@ struct AnalystChatView: View {
         .shepherdPanel()
     }
 
+    @ViewBuilder
+    private func reviewRequest(_ turn: ConversationTurn) -> some View {
+        if let pending = session.pendingReview, pending.turnID == turn.id {
+            ReviewRequestView(
+                request: pending.request,
+                disabled: !session.canDecideReview(for: turn),
+                needsModel: session.modelNotice != nil,
+                approve: { session.beginReviewAction { await $0.approveReview() } },
+                overview: { session.beginReviewAction { await $0.useOverviewInstead() } },
+                cancel: { session.beginReviewAction { await $0.cancelReview() } }
+            )
+        } else {
+            Text("This question needed a full review, and that request has ended. Choose Retry to be asked again.")
+                .textSelection(.enabled)
+        }
+    }
+
     private func turnStatusTitle(_ turn: ConversationTurn) -> String {
         switch turn.status {
-        case .completed: "Answer"
+        case .completed: turn.evidence.isEmpty ? "Answer" : "Calculated by Shepherd"
         case .clarification: "Clarification needed"
-        case .failed: "Query failed"
+        case .failed: "Couldn’t answer"
         case .cancelled: "Cancelled"
+        case .reviewRequired: "Needs your approval"
         }
     }
 

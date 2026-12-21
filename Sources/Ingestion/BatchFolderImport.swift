@@ -120,6 +120,28 @@ struct BatchFolderImportPlan: Identifiable, Equatable, Sendable {
     var existingTransactions: [Transaction]
     var existingBrokerageLinks: [UUID: String] = [:]
     var importHistory: [ImportBatchRecord] = []
+    /// What the user typed as today's balance for accounts this import creates.
+    var balanceEntries: [UUID: String] = [:]
+
+    /// Whether to ask for a balance beside this file. Each new account is asked about once.
+    func asksForBalance(_ item: BatchFolderItem) -> Bool {
+        guard item.included, item.isNewAccount, item.stagedTransactions != nil,
+              let account = item.selectedAccount, !account.kind.isInvestment else { return false }
+        return items.first { $0.included && $0.stagedTransactions != nil && $0.selectedAccount?.id == account.id }?.id == item.id
+    }
+
+    func openingBalances(now: Date) throws -> [BalanceObservation] {
+        var seen: Set<UUID> = []
+        return try items.compactMap { item in
+            guard item.canCommit, item.isNewAccount, item.stagedTransactions != nil,
+                  let account = item.selectedAccount, !account.kind.isInvestment, seen.insert(account.id).inserted,
+                  let text = balanceEntries[account.id], !text.allSatisfy(\.isWhitespace) else { return nil }
+            guard let amount = BalanceObservation.parseAmount(text) else {
+                throw CSVError.invalid("Enter a valid balance for \(account.name), such as 1234.56, or leave it blank.")
+            }
+            return .entered(amount, for: account, now: now)
+        }
+    }
 
     var availableAccounts: [Account] {
         var seen = Set(existingAccounts.map(\.id))

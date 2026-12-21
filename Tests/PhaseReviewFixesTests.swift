@@ -228,7 +228,9 @@ final class PhaseReviewFixesTests: XCTestCase {
         XCTAssertNil(result[2].accountName)
         XCTAssertEqual(result[2].period?.label, "2025")
         XCTAssertEqual(result[3].summaryLines, ["Topic: holdings"])
-        XCTAssertNil(scopes(["What did I spend in November?", "What did I spend in the last 30 days?"])[1].period)
+        XCTAssertEqual(scopes(["What did I spend in November?", "What did I spend in the last 30 days?"])[1].period?.window, .trailing30Days)
+        // Dates the resolver can't express are left out, never replaced with old ones.
+        XCTAssertNil(scopes(["What did I spend in November?", "What did I spend last week?"])[1].period)
     }
 
     func testFollowUpsKeepFilters() {

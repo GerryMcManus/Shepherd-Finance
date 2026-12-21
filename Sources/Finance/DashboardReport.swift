@@ -278,28 +278,9 @@ struct DashboardReport: Sendable {
 
         // Precompute classified transactions in scope for exact row-level drill-down.
         let accountMap = Dictionary(uniqueKeysWithValues: snapshot.accounts.map { ($0.id, $0) })
-        let confirmedTransfers = snapshot.confirmedTransferTransactionIDs()
-        let mergedRoles = TransactionClassifier.mergedCategoryRoles(policy: policy, records: snapshot.categories)
-        let scopedAccountIDs = Set(snapshot.accounts.filter { flowFilter.matchesKindAndID($0) }.map(\.id))
-        let scopedTx = snapshot.transactions
-            .filter {
-                scopedAccountIDs.contains($0.accountID)
-                    && LedgerCalendar.contains(date: $0.postedAt, in: scope, interpretation: policy.dateInterpretation, calendar: cal)
-            }
-            .sorted {
-                if $0.postedAt != $1.postedAt { return $0.postedAt > $1.postedAt }
-                return $0.merchant < $1.merchant
-            }
-        let classified = scopedTx.map {
-            TransactionClassifier.classify(
-                $0,
-                snapshot: snapshot,
-                accountMap: accountMap,
-                confirmedTransferIDs: confirmedTransfers,
-                mergedRoles: mergedRoles,
-                policy: policy
-            )
-        }
+        let classified = TransactionClassifier.classified(
+            snapshot: snapshot, scope: scope, filter: flowFilter, policy: policy
+        )
 
         let hasAnyData = !snapshot.accounts.isEmpty
             || !snapshot.transactions.isEmpty

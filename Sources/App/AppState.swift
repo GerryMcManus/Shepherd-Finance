@@ -77,33 +77,21 @@ final class AppState: ObservableObject {
             categories = try await database.fetchCategories()
         } catch { errorMessage = error.localizedDescription }
     }
-    func saveCreditUnionBalance(name: String, kind: AccountKind, balance: Decimal, existingID: UUID?) async throws {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw CSVError.invalid("Enter an account name.") }
-        var account: Account
+    /// Saves today's balance. For cards and loans, `amount` is what the user owes.
+    func saveBalance(name: String, kind: AccountKind, amount: Decimal, existingID: UUID?) async throws {
+        let account: Account
         if let existingID {
-            guard let found = accounts.first(where: { $0.id == existingID && ($0.kind == .checking || $0.kind == .savings || $0.institution == "Credit union") }) else { throw CSVError.invalid("The account is no longer available.") }
+            guard let found = accounts.first(where: { $0.id == existingID && !$0.kind.isInvestment }) else { throw CSVError.invalid("The account is no longer available.") }
             account = found
         } else {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw CSVError.invalid("Enter an account name.") }
             guard !accounts.contains(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) else { throw CSVError.invalid("An account with that name already exists. Select it to update its balance.") }
-            account = Account(name: trimmed, institution: "Bank", kind: kind, balance: balance)
+            account = Account(name: trimmed, institution: "Bank", kind: kind, balance: 0)
         }
-        account.balance = balance
-        try await database.save(accounts: [account])
-        let observation = BalanceObservation(
-            accountID: account.id,
-            effectiveDate: Date(),
-            cutoffBoundary: .endOfDay,
-            rawAmount: balance,
-            accountKind: account.kind,
-            debtConvention: .signed,
-            currency: "USD",
-            sourceKind: .manual,
-            provenance: "Manual balance entry"
-        )
-        try await database.saveBalanceObservation(observation)
+        try await database.recordBalance(.entered(amount, for: account), newAccount: existingID == nil ? account : nil)
         await refresh()
-        notice = "Account balance saved. Update it when it changes; it is not synced automatically."
+        notice = "Balance saved for \(account.name). Update it when it changes; it is not synced automatically."
     }
     private func checkLegacyName(_ name: String, matched: Bool) throws {
         if !matched && accounts.contains(where: {
@@ -148,7 +136,7 @@ final class AppState: ObservableObject {
         let uncategorized = transactions.filter { !known.contains($0.id) && $0.category == nil }.count
         if uncategorized > 0 { message += " \(uncategorized) need a category." }
         if !result.batchIDs.isEmpty {
-            message += " Bank and card balances did not change. To undo transactions, open Reconcile → Import History."
+            message += " Balances of accounts you already had did not change. To undo transactions, open Reconcile → Import History."
         }
         notice = message
     }
@@ -181,7 +169,7 @@ final class AppState: ObservableObject {
             sourceKind: .manual,
             provenance: provenance
         )
-        try await database.saveBalanceObservation(observation)
+        try await database.recordBalance(observation)
         await refresh()
     }
 

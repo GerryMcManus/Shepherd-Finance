@@ -2,7 +2,7 @@
 
 [Roadmap](ROADMAP.md) · [Spec](SPEC.md) · [Prompts](PROMPTS.md)
 
-**Next chat** — [08 · Verified financial tools and review consent](PROMPTS.md#phase-08). Phases 01–07 are verified, with review fixes to 04–07 recorded below. Before starting, do the manual app check in the last entry. Start Phase 08 by adding typed financial tools routed through `Sources/Finance/` services and enforcing the full-review consent gate across tools and SQL.
+**Next chat** — [09 · Approved memory and change proposals](PROMPTS.md#phase-09). Phases 01–08 are verified. Before starting, do the short chat check in the last entry.
 
 ## Phase tracker
 
@@ -17,7 +17,7 @@ Update the row after each chat. Use Planned, In progress, Blocked, Verified or D
 | [05](PROMPTS.md#phase-05) | Import integrity and reconciliation | Verified | Encrypted migration v9, staged import/rollback, observations, transfer review, full offline suite (95 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [06](PROMPTS.md#phase-06) | Shared financial calculations | Verified | Pure Swift `Sources/Finance/` services, `DatabaseManager.fetchFinancialSnapshot()`, SPEC §2 fixtures + edge cases, full offline suite (114 passed, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [07](PROMPTS.md#phase-07) | Dashboard and date ranges | Verified | `DashboardReport`, upgraded `DashboardView`/`DashboardSheets`, `AppState.financialSnapshot`, row-level drill-downs, date/account filters, full offline suite (118 passed, 2 opt-in skips), and unsigned Debug Mac build passed. |
-| [08](PROMPTS.md#phase-08) | Verified financial tools and review consent | Planned | — |
+| [08](PROMPTS.md#phase-08) | Verified financial tools and review consent | Verified | Seven typed tools on the dashboard’s services, answer checks, one-time review approval, encrypted migration v10, full offline suite (164 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [09](PROMPTS.md#phase-09) | Approved memory and change proposals | Planned | — |
 | [10](PROMPTS.md#phase-10) | Multi-step investigations | Planned | — |
 | [11](PROMPTS.md#phase-11) | Interactive charts and reports | Planned | — |
@@ -147,3 +147,25 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - Fixed: candidate descriptions showed the previous day in time zones west of UTC.
 - `Tests/ObviousTransferTests.swift` covers the rule, changed lists, all-or-none approval and undo. The local samples go from 27 decisions to 4. Full `swift test --build-system native` ran 142 tests with 2 opt-in skips and no failures. The unsigned Debug Mac build passed.
 - Not checked: clicking through Reconcile in the running app. Phase 09 can reuse this rule for proposed transfer flags. Next eligible prompt is still [08](PROMPTS.md#phase-08).
+
+### 2026-12-21 · Phase 08 · Verified on branch phase-8 (uncommitted, on top of ce9da12)
+
+- The user checked import, Reconcile, categories, the dashboard and chat follow-ups in the running app and reported that phases 04–07 work. This closes the manual checks listed in the entries above.
+- **Tools** — `Sources/AI/FinancialTools.swift` adds overview, balances, transactions, spending, compare_spending, runway and portfolio. They call the dashboard’s services on one consistent encrypted snapshot. Each result carries units, period, accounts, balance dates, ledger revision, completeness, formula and figures. `SpendingAnalysis.swift` holds the shared breakdown.
+- **Routing** — `QuestionRouter` answers only questions it fully understands. Otherwise the model picks a tool or writes SQL, with one repair. Dates and filters stated in the question always win, and a question naming two periods is always compared.
+- **Checks** — Shepherd writes the headline answer. `AnswerVerifier` drops a model comment or SQL summary if its numbers, units, subjects, dates or direction don’t match the evidence.
+- **Reviews** — `ReviewConsent.swift` holds a one-question approval in memory for up to 10 minutes. It is checked before every read. Stop, a new question, a retry, a thread change, a relaunch or a changed account ends it. The SQL authorizer blocks queries that combine transactions with holdings before the first row.
+- **Schema** — migration `v10_verified_tools` adds `analyst_turns.evidence_json` and revision triggers on balance observations, pending items and trades. Existing conversations are kept. An older build can’t record evidence, so back up before downgrading.
+- **Decisions** — price refreshes don’t mark portfolio answers stale, because the price date is shown. Fast mode skips the model comment. Reviews list recorded facts and give no advice.
+- **Tests** — `Tests/VerifiedToolsPhase08Tests.swift` compares dashboard and chat over six date ranges and one account. It covers false numbers, stale and partial evidence, refusal, changed scope, expiry, cancellation, blocked SQL and the v9 to v10 upgrade. Full `swift test --build-system native` ran 164 tests in two parallel groups with 2 opt-in skips and no failures. The unsigned Debug Mac build, `git diff --check` and the secret scan passed. Consent, answer and evidence views were rendered with fictional data, including narrow and dark.
+- **Live 9B check with fictional data** — calculated answers were right and wrong tool calls were repaired. It exposed three faults, now fixed and tested: a category in the grouping field, one month answered when two were asked for, and prompt text shown as a clarification.
+- **Gaps** — clicking through the signed app and keyboard use are not checked. The 9B model often can’t answer averages or weekday patterns, and then asks a question or fails without inventing a number. Custom SQL can use different rules from the dashboard and is labeled. The number check is conservative and can drop a correct comment.
+- **Manual check** — ask “How much did I spend last month?” and compare it with Dashboard → Last month. Ask “Should I buy a second property?”, try **Use current overview**, then ask again and try **Conduct full review**. Next eligible prompt is [09](PROMPTS.md#phase-09).
+
+### 2026-12-21 · Phase 05 follow-up · Card and loan balances
+
+- At the user's request, **Set balance…** now covers credit cards and loans, and can add them. The user enters what they owe as a positive number. Previously it offered only checking and savings, so the dashboard's missing-balance warning for a card could not be cleared there.
+- The import screen asks once per new bank, card or loan account for today's balance. It is optional and saved in the same all-or-nothing write. A blank stays unknown and keeps the dashboard warning.
+- `DatabaseManager.recordBalance` saves the dated observation and keeps `accounts.balance` in step with the newest entry up to today. Reconcile uses it too, so custom chat queries see the same balance. Investment accounts keep the value from their positions file. No migration.
+- `CreditUnionBalanceView` is now `AccountBalanceView`. `Tests/AccountBalanceTests.swift` covers signs, overpayment, older and future entries, import and rollback on a bad amount. Full `swift test --build-system native` ran 169 tests in two parallel groups with 2 opt-in skips and no failures. The unsigned Debug Mac build and secret scan passed. Both screens were rendered with fictional data.
+- Not checked: clicking through the running app. Credit limits, statement balances, minimum payments, due dates and interest rates are not tracked and have no phase yet. Next eligible prompt is still [09](PROMPTS.md#phase-09).

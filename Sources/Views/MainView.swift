@@ -24,7 +24,7 @@ struct MainView: View {
     @State var selection = FinanceSection.dashboard
     // Keep work in progress when moving between sections.
     @State private var search = ""
-    @State private var analyst = AnalystSession()
+    @State private var analyst = AnalystSession(toolbox: .live)
 
     var body: some View {
         HStack(spacing: 0) {

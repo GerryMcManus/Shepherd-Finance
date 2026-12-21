@@ -50,7 +50,7 @@ struct TransactionSyncView: View {
                     TextField("Last four digits only", text: $rules.lastFour)
                 }
                 if !state.accounts.contains(where: { $0.kind == .creditCard && $0.isActive }) {
-                    Text("To add a card, import a bank CSV as a credit card under Transactions.").font(.callout)
+                    Text("To add a card, use Set balance… on the dashboard or import its CSV under Transactions.").font(.callout)
                 }
             }.disabled(!loaded || state.syncingMail)
             .textFieldStyle(.roundedBorder).shepherdPanel()

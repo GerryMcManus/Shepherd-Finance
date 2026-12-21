@@ -89,7 +89,7 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $showingPending) { PendingView() }
         .sheet(isPresented: $showingReconciliation) { ReconciliationView() }
-        .sheet(isPresented: $balanceSheet) { CreditUnionBalanceView() }
+        .sheet(isPresented: $balanceSheet) { AccountBalanceView() }
     }
 
     // MARK: - Header & Filters

@@ -282,6 +282,33 @@ enum TransactionClassifier {
         return merged
     }
 
+    /// Posted rows in one period and account filter, newest first, as every surface classifies them.
+    static func classified(
+        snapshot: FinancialLedgerSnapshot,
+        scope: LedgerDateScope,
+        filter: FinancialAccountFilter,
+        policy: FinancialCalculationPolicy
+    ) -> [ClassifiedTransaction] {
+        let calendar = policy.calendar
+        let accountMap = Dictionary(uniqueKeysWithValues: snapshot.accounts.map { ($0.id, $0) })
+        let confirmed = snapshot.confirmedTransferTransactionIDs()
+        let roles = mergedCategoryRoles(policy: policy, records: snapshot.categories)
+        let accountIDs = Set(snapshot.accounts.filter { filter.matchesKindAndID($0) }.map(\.id))
+        return snapshot.transactions
+            .filter {
+                accountIDs.contains($0.accountID)
+                    && LedgerCalendar.contains(date: $0.postedAt, in: scope, interpretation: policy.dateInterpretation, calendar: calendar)
+            }
+            .sorted {
+                if $0.postedAt != $1.postedAt { return $0.postedAt > $1.postedAt }
+                return $0.merchant < $1.merchant
+            }
+            .map {
+                classify($0, snapshot: snapshot, accountMap: accountMap, confirmedTransferIDs: confirmed,
+                         mergedRoles: roles, policy: policy)
+            }
+    }
+
     static func classify(
         _ transaction: Transaction,
         snapshot: FinancialLedgerSnapshot,

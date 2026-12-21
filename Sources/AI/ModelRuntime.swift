@@ -99,13 +99,17 @@ enum AnalystProgress: Equatable, Sendable {
     case repairingQuery
     case readingLedger
     case summarizing
+    case calculating
+    case reviewing(Int, Int)
 
     var label: String {
         switch self {
-        case .generatingQuery: "Generating a read-only query"
-        case .repairingQuery: "Correcting the query"
+        case .generatingQuery: "Choosing how to answer"
+        case .repairingQuery: "Correcting the request"
         case .readingLedger: "Reading the ledger"
-        case .summarizing: "Summarizing verified results"
+        case .summarizing: "Checking the wording against the results"
+        case .calculating: "Calculating from your ledger"
+        case .reviewing(let step, let total): "Reviewing, step \(step) of \(total)"
         }
     }
 }

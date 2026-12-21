@@ -5,6 +5,8 @@ enum TurnStatus: String, Codable, Sendable {
     case clarification
     case failed
     case cancelled
+    /// Waiting for the user to allow or refuse a full review. Nothing has been answered.
+    case reviewRequired
 }
 
 struct ConversationPeriod: Codable, Equatable, Sendable {
@@ -13,6 +15,8 @@ struct ConversationPeriod: Codable, Equatable, Sendable {
     var label: String
     var startUnix: TimeInterval
     var endUnix: TimeInterval
+    /// Set for ranges that are not one calendar month or year, such as the past 30 days.
+    var window: LedgerDatePreset?
 }
 
 struct ConversationScope: Codable, Equatable, Sendable {
@@ -26,6 +30,8 @@ struct ConversationScope: Codable, Equatable, Sendable {
     var isComparison: Bool = false
     var clarificationPendingFor: String?
     var constraints: [String] = []
+    /// The tool behind the last answer, so “And October?” repeats the same calculation.
+    var lastTool: FinancialToolRequest?
 
     var isEmpty: Bool {
         topic == nil && category == nil && merchant == nil && accountName == nil
@@ -73,9 +79,10 @@ struct ConversationTurn: Identifiable, Equatable, Codable, Sendable {
     var elapsedMilliseconds: Int?
     var createdAt: Date
     var updatedAt: Date
+    var evidence: [ToolEvidence] = []
 
     func isStale(currentRevision: Int64) -> Bool {
-        status == .completed && !sql.isEmpty && ledgerRevision < currentRevision
+        status == .completed && !(sql.isEmpty && evidence.isEmpty) && ledgerRevision < currentRevision
     }
 }
 
@@ -333,7 +340,7 @@ enum ConversationScopeResolver {
         if lower.contains("balance") || lower.contains("net worth") {
             return "balances"
         }
-        if lower.contains("holding") || lower.contains("portfolio") {
+        if lower.contains("holding") || lower.contains("portfolio") || lower.contains("investment") {
             return "holdings"
         }
         return nil
@@ -412,6 +419,7 @@ enum ConversationScopeResolver {
             let label = monthMap.first(where: { $0.month == month })?.label ?? "Month \(month)"
             return makeMonthPeriod(year: year, month: month, monthName: label)
         }
+        if let window = extractWindow(lower, now: now) { return window }
         if lower.contains("last year") || lower.contains("previous year") {
             return makeYearPeriod(year: currentYear - 1)
         }
@@ -419,6 +427,44 @@ enum ConversationScopeResolver {
             return makeYearPeriod(year: currentYear)
         }
         return nil
+    }
+
+    /// Matches “past 30 days”, “last six months”, “today”, “all time” and similar ranges.
+    static let windowPattern = #"\b(?:last|past|previous|trailing) (\d{1,3}|two|three|four|six|twelve) (day|week|month)s?\b|\bpast (month|year)\b|\ball time\b|\bever\b|\btoday\b|\byesterday\b"#
+
+    private static func extractWindow(_ lower: String, now: Date) -> ConversationPeriod? {
+        guard let range = lower.range(of: windowPattern, options: .regularExpression) else { return nil }
+        let words = lower[range].split(separator: " ").map(String.init)
+        let utc = LedgerCalendar.gmt
+        let today = LedgerDay(from: now, in: utc)
+        let preset: LedgerDatePreset
+        switch words {
+        case ["all", "time"], ["ever"]: preset = .allTime
+        case ["today"]: preset = .custom(start: today, end: today)
+        case ["yesterday"]: preset = .custom(start: today.addingDays(-1), end: today.addingDays(-1))
+        case ["past", "month"]: preset = .trailing30Days
+        case ["past", "year"]: preset = .trailing12Months
+        default:
+            guard words.count == 3 else { return nil }
+            let spelled = ["two": 2, "three": 3, "four": 4, "six": 6, "twelve": 12]
+            guard let count = Int(words[1]) ?? spelled[words[1]], count > 0 else { return nil }
+            if words[2].hasPrefix("month") {
+                if count == 12 { preset = .trailing12Months; break }
+                let tomorrow = today.addingDays(1).startOfDay(in: utc)
+                guard let start = utc.date(byAdding: .month, value: -count, to: tomorrow) else { return nil }
+                preset = .custom(start: LedgerDay(from: start, in: utc), end: today)
+            } else {
+                let days = words[2].hasPrefix("week") ? count * 7 : count
+                preset = days == 30 ? .trailing30Days : .custom(start: today.addingDays(1 - days), end: today)
+            }
+        }
+        let scope = LedgerCalendar.resolveScope(preset, asOf: now, calendar: utc)
+        return ConversationPeriod(
+            year: scope.endDay?.year ?? today.year, month: nil, label: scope.label,
+            startUnix: scope.localStart?.timeIntervalSince1970 ?? 0,
+            endUnix: (scope.localExclusiveEnd ?? today.exclusiveNextDayStart(in: utc)).timeIntervalSince1970,
+            window: preset
+        )
     }
 
     static func makeMonthPeriod(year: Int, month: Int, monthName: String) -> ConversationPeriod? {

@@ -10,14 +10,20 @@ struct LedgerResult: Sendable, ExpressibleByArrayLiteral {
     init(arrayLiteral elements: Row...) { rows = elements }
 }
 
+/// What one custom query may read. Ordinary questions stay in one area of the ledger.
+enum LedgerAccess: Sendable {
+    case targeted, approvedReview
+}
+
 enum LedgerReadError: LocalizedError {
-    case invalid, forbidden, exhausted, unavailable
+    case invalid, forbidden, exhausted, unavailable, needsReview
 
     var errorDescription: String? {
         switch self {
         case .invalid: "Invalid financial query. Try rephrasing your question."
         case .forbidden: "This query exceeds the permitted financial data or operations."
         case .exhausted: "The query reached a processing limit. Try a smaller date range or a simpler question."
+        case .needsReview: "This query combines your spending with your investments, which needs a full review."
         case .unavailable: "The ledger could not be read. Please try again."
         }
     }
@@ -53,7 +59,13 @@ struct LedgerReader: Sendable {
         queue = try DatabaseQueue(path: path, configuration: configuration)
     }
 
-    private static func restrict(_ db: OpaquePointer) throws {
+    /// Tables the authorizer saw while a statement was prepared, subqueries included.
+    private final class TablesRead {
+        var names: Set<String> = []
+        var needsReview: Bool { names.isSuperset(of: ["transactions", "holdings"]) }
+    }
+
+    private static func restrict(_ db: OpaquePointer, recording tables: TablesRead) throws {
         guard sqlite3_db_readonly(db, "main") == 1 else { throw LedgerReadError.unavailable }
         sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 262144)
         sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, 16384)
@@ -62,12 +74,13 @@ struct LedgerReader: Sendable {
         sqlite3_limit(db, SQLITE_LIMIT_COMPOUND_SELECT, 8)
         sqlite3_limit(db, SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 256)
         sqlite3_limit(db, SQLITE_LIMIT_VDBE_OP, 25000)
-        guard sqlite3_set_authorizer(db, { _, action, first, second, database, _ in
+        guard sqlite3_set_authorizer(db, { context, action, first, second, database, _ in
             switch action {
             case SQLITE_SELECT: return SQLITE_OK
             case SQLITE_READ:
                 guard let first, let second, let allowed = LedgerReader.columns[String(cString: first)],
                       database.map({ String(cString: $0) == "main" }) ?? true else { return SQLITE_DENY }
+                Unmanaged<TablesRead>.fromOpaque(context!).takeUnretainedValue().names.insert(String(cString: first))
                 // SQLite reports an empty column for table-only reads such as COUNT(*).
                 return second.pointee == 0 || allowed.contains(String(cString: second)) ? SQLITE_OK : SQLITE_DENY
             case SQLITE_FUNCTION:
@@ -75,7 +88,7 @@ struct LedgerReader: Sendable {
                 return SQLITE_OK
             default: return SQLITE_DENY
             }
-        }, nil) == SQLITE_OK else { throw LedgerReadError.unavailable }
+        }, Unmanaged.passUnretained(tables).toOpaque()) == SQLITE_OK else { throw LedgerReadError.unavailable }
     }
 
     struct Limits: Sendable {
@@ -99,15 +112,21 @@ struct LedgerReader: Sendable {
         }
     }
 
-    func read(_ sql: String, limits: Limits = Limits()) async throws -> LedgerResult {
+    func read(_ sql: String, limits: Limits = Limits(), access: LedgerAccess = .targeted) async throws -> LedgerResult {
         try Task.checkCancellation()
         do {
             // GRDB interrupts the active statement when the awaiting task is cancelled.
             let result = try await queue.unsafeRead { database in
                 guard let db = database.sqliteConnection else { throw LedgerReadError.unavailable }
-                try Self.restrict(db)
-                defer { sqlite3_set_authorizer(db, nil, nil) }
-                return try Self.run(sql, limits: limits, db: db)
+                let tables = TablesRead()
+                try Self.restrict(db, recording: tables)
+                defer {
+                    sqlite3_set_authorizer(db, nil, nil)
+                    withExtendedLifetime(tables) {}
+                }
+                return try Self.run(sql, limits: limits, db: db) {
+                    if access == .targeted, tables.needsReview { throw LedgerReadError.needsReview }
+                }
             }
             try Task.checkCancellation()
             return result
@@ -117,7 +136,8 @@ struct LedgerReader: Sendable {
         }
     }
 
-    private static func run(_ sql: String, limits: Limits, db: OpaquePointer) throws -> LedgerResult {
+    private static func run(_ sql: String, limits: Limits, db: OpaquePointer,
+                            authorize: () throws -> Void) throws -> LedgerResult {
         let budget = Budget(limits)
         try budget.check()
         guard sql.utf8.count <= 16384, sql.uppercased().hasPrefix("SELECT "),
@@ -145,6 +165,9 @@ struct LedgerReader: Sendable {
         }
         guard sqlite3_stmt_readonly(statement) != 0, sqlite3_bind_parameter_count(statement) == 0
         else { throw LedgerReadError.forbidden }
+
+        // Checked after preparation and before the first row is read.
+        try authorize()
 
         let indices = 0..<sqlite3_column_count(statement)
         let names = try indices.map { index in

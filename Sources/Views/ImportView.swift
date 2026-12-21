@@ -194,6 +194,7 @@ struct ImportView: View {
             }
             if item.format != .unsupported { accountRow(item) }
             if let editing, editing.itemID == item.id { accountForm(item) }
+            else if let account = item.selectedAccount, plan?.asksForBalance(item) == true { balanceRow(account) }
             if item.chargesLookReversed {
                 HStack {
                     Text("Most rows here look like money in. If they are purchases, reverse the amounts.")
@@ -288,6 +289,20 @@ struct ImportView: View {
                     .foregroundStyle(item.selectedAccount == nil ? ShepherdPalette.accent : ShepherdPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private func balanceRow(_ account: Account) -> some View {
+        let prompt = account.kind.isDebt ? "Amount owed today" : "Balance today"
+        return HStack(spacing: 10) {
+            Text(prompt)
+            TextField("Optional", text: Binding(
+                get: { plan?.balanceEntries[account.id] ?? "" }, set: { plan?.balanceEntries[account.id] = $0 }
+            ))
+            .textFieldStyle(.roundedBorder).frame(width: 130)
+            .accessibilityLabel("\(prompt) for \(account.name)")
+            Text(account.kind.isDebt ? "Without it, net worth leaves out this debt." : "Without it, net worth counts this account as $0.")
+                .font(.caption).foregroundStyle(ShepherdPalette.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 

@@ -242,6 +242,24 @@ actor DatabaseManager {
                 CREATE INDEX transfer_candidates_status ON transfer_candidates(status, created_at DESC);
                 """)
         }
+        migrator.registerMigration("v10_verified_tools") { db in
+            try db.execute(sql: "ALTER TABLE analyst_turns ADD COLUMN evidence_json BLOB")
+            // Tools also read these tables, so a change to them makes saved answers stale. Price
+            // refreshes are left out: portfolio answers state their own price date.
+            for table in ["balance_observations", "pending_transactions", "investment_trades"] {
+                for event in ["INSERT", "UPDATE", "DELETE"] {
+                    try db.execute(sql: """
+                        CREATE TRIGGER analyst_revision_\(table)_\(event.lowercased())
+                        AFTER \(event) ON \(table)
+                        BEGIN
+                            UPDATE analyst_ledger_state
+                            SET revision = revision + 1, updated_at = strftime('%s', 'now')
+                            WHERE id = 1;
+                        END;
+                        """)
+                }
+            }
+        }
         try migrator.migrate(db)
         let ro = try LedgerReader(path: path, key: key)
         writer = db; reader = ro
@@ -346,9 +364,9 @@ actor DatabaseManager {
         try db.execute(sql: "DELETE FROM holdings WHERE accountID = ?", arguments: [account.id.uuidString])
         for h in holdings { try db.execute(sql: "INSERT INTO holdings (id, accountID, symbol, name, quantity, costBasis, marketPrice, currentValue) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", arguments: [h.id.uuidString, h.accountID.uuidString, h.symbol, h.name, h.quantity.map { "\($0)" } ?? "", h.costBasis.map { "\($0)" } ?? "", h.marketPrice.map { "\($0)" }, h.currentValue.map { "\($0)" }]) }
     }
-    func executeReadOnly(sql: String) async throws -> LedgerResult {
+    func executeReadOnly(sql: String, access: LedgerAccess = .targeted) async throws -> LedgerResult {
         guard let reader else { throw DatabaseError.locked }
-        return try await reader.read(sql.trimmingCharacters(in: .whitespacesAndNewlines))
+        return try await reader.read(sql.trimmingCharacters(in: .whitespacesAndNewlines), access: access)
     }
 }
 
@@ -733,7 +751,8 @@ extension DatabaseManager: ConversationStore {
                     ledgerRevision: row["ledger_revision"],
                     elapsedMilliseconds: row["elapsed_ms"],
                     createdAt: Date(timeIntervalSince1970: row["created_at"]),
-                    updatedAt: Date(timeIntervalSince1970: row["updated_at"])
+                    updatedAt: Date(timeIntervalSince1970: row["updated_at"]),
+                    evidence: (row["evidence_json"] as Data?).flatMap { try? decoder.decode([ToolEvidence].self, from: $0) } ?? []
                 )
             }
         }
@@ -765,6 +784,7 @@ extension DatabaseManager: ConversationStore {
         guard let writer else { throw DatabaseError.locked }
         let encoder = JSONEncoder()
         let rowsData = try encoder.encode(turn.rows)
+        let evidenceData = turn.evidence.isEmpty ? nil : try encoder.encode(turn.evidence)
         let scopeJSON = try turn.scope.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
         try await writer.write { db in
             let threadExists = try Bool.fetchOne(db, sql: """
@@ -776,9 +796,9 @@ extension DatabaseManager: ConversationStore {
                 INSERT INTO analyst_turns (
                     id, thread_id, sequence, question, answer, status, model, mode,
                     sql, rows_json, truncated, resolved_scope_json, ledger_revision,
-                    elapsed_ms, created_at, updated_at
+                    elapsed_ms, created_at, updated_at, evidence_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     question = excluded.question,
                     answer = excluded.answer,
@@ -791,6 +811,7 @@ extension DatabaseManager: ConversationStore {
                     resolved_scope_json = excluded.resolved_scope_json,
                     ledger_revision = excluded.ledger_revision,
                     elapsed_ms = excluded.elapsed_ms,
+                    evidence_json = excluded.evidence_json,
                     updated_at = excluded.updated_at
                 """, arguments: [
                     turn.id.uuidString,
@@ -808,7 +829,8 @@ extension DatabaseManager: ConversationStore {
                     turn.ledgerRevision,
                     turn.elapsedMilliseconds,
                     turn.createdAt.timeIntervalSince1970,
-                    turn.updatedAt.timeIntervalSince1970
+                    turn.updatedAt.timeIntervalSince1970,
+                    evidenceData
                 ])
 
             try db.execute(sql: """
@@ -1116,6 +1138,35 @@ extension DatabaseManager {
         try await writer.write { db in
             try Self.insertBalanceObservation(db, observation: observation)
         }
+    }
+
+    /// Saves a dated balance, and the account if it is new. The account's stored balance follows
+    /// its newest entry. Investment accounts keep the value from their positions file.
+    func recordBalance(_ observation: BalanceObservation, newAccount: Account? = nil, now: Date = Date()) async throws {
+        guard let writer else { throw DatabaseError.locked }
+        try await writer.write { db in
+            if let account = newAccount {
+                try db.execute(sql: "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?)", arguments: [
+                    account.id.uuidString, account.name, account.institution, account.kind.rawValue, "\(account.balance)", account.isActive
+                ])
+            }
+            try Self.recordBalanceInTransaction(db, observation, now: now)
+        }
+    }
+
+    private static func recordBalanceInTransaction(_ db: Database, _ observation: BalanceObservation, now: Date) throws {
+        let id = observation.accountID.uuidString
+        guard let kind = try String.fetchOne(db, sql: "SELECT kind FROM accounts WHERE id = ?", arguments: [id]).flatMap(AccountKind.init(rawValue:)) else {
+            throw CSVError.invalid("The account is no longer available.")
+        }
+        try insertBalanceObservation(db, observation: observation)
+        let endOfToday = PendingTransaction.ledgerDay(now).addingTimeInterval(86_399)
+        guard !kind.isInvestment, observation.effectiveDate <= endOfToday else { return }
+        let newer = try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM balance_observations WHERE account_id = ? AND effective_date > ? AND effective_date <= ?
+            """, arguments: [id, observation.effectiveDate.timeIntervalSince1970, endOfToday.timeIntervalSince1970]) ?? 0
+        guard newer == 0 else { return }
+        try db.execute(sql: "UPDATE accounts SET balance = ? WHERE id = ?", arguments: [observation.signedBalance.description, id])
     }
 
     func fetchBalanceObservations(accountID: UUID? = nil) async throws -> [BalanceObservation] {
@@ -1481,6 +1532,10 @@ extension DatabaseManager {
                 committedFiles += 1
             }
 
+            for observation in try plan.openingBalances(now: importedAt) {
+                try Self.recordBalanceInTransaction(db, observation, now: importedAt)
+            }
+
             let candidates = try Self.syncTransferCandidatesInTransaction(db)
             return BatchFolderCommitResult(
                 committedFiles: committedFiles,
@@ -1537,6 +1592,19 @@ extension DatabaseManager {
                     )
                 }
         }
+    }
+
+    /// Pairs a snapshot with its revision, reading again if a write lands in between.
+    func readLedgerSnapshot() async throws -> LedgerSnapshotRead {
+        for _ in 0..<3 {
+            let revision = try await fetchLedgerRevision()
+            let snapshot = try await fetchFinancialSnapshot()
+            if try await fetchLedgerRevision() == revision {
+                return LedgerSnapshotRead(snapshot: snapshot, revision: revision)
+            }
+            try Task.checkCancellation()
+        }
+        throw LedgerReadError.unavailable
     }
 
     func fetchFinancialSnapshot() async throws -> FinancialLedgerSnapshot {
