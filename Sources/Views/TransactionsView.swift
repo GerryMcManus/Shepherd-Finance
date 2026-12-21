@@ -13,6 +13,7 @@ struct TransactionsView: View {
     @State private var kind: AccountKind = .checking
     @State private var syncSetup = false
     @State private var showingPending = false
+    @State private var showingReconciliation = false
     @State private var showingImport = false
     @State private var inboxSelection: URL?
 
@@ -32,6 +33,10 @@ struct TransactionsView: View {
                     else { Task { state.notice = await state.syncTransactions() } }
                 }.disabled(state.syncingMail)
                 if !state.accounts.isEmpty {
+                    let pendingTransfers = state.transferCandidates.filter { $0.status == .pendingReview }.count
+                    Button(pendingTransfers > 0 ? "Reconcile (\(pendingTransfers))" : "Reconcile") {
+                        showingReconciliation = true
+                    }
                     Button("Pending (\(state.pending.count))") { showingPending = true }
                 }
                 if !state.transactions.isEmpty { importButton }
@@ -63,7 +68,11 @@ struct TransactionsView: View {
         .padding(26)
         .sheet(isPresented: $syncSetup) { TransactionSyncView() }
         .sheet(isPresented: $showingPending) { PendingView() }
+        .sheet(isPresented: $showingReconciliation) { ReconciliationView() }
         .sheet(isPresented: $showingImport) { importSheet }
+        .sheet(item: $state.stagedImport) { staged in
+            StagedImportReviewSheet(staged: staged)
+        }
     }
 
     private var searchField: some View {
@@ -193,11 +202,105 @@ struct TransactionsView: View {
     }
     private func chooseFile() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.commaSeparatedText, .tabSeparatedText, .plainText]; panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url { showingImport = false; Task { await state.importCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind, bank: bank) } }
+        if panel.runModal() == .OK, let url = panel.url { showingImport = false; Task { await state.stageCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind, bank: bank) } }
     }
     private func importInbox() {
         guard let url = inboxSelection, state.inboxFiles.contains(url) else { state.errorMessage = "The selected Inbox file is no longer available."; return }
-        showingImport = false; inboxSelection = nil; Task { await state.importCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind, bank: bank) }
+        showingImport = false; inboxSelection = nil; Task { await state.stageCSV(url: url, institution: existingInstitution ?? institution, format: institution, accountName: accountName, kind: kind, bank: bank) }
+    }
+}
+
+private struct StagedImportReviewSheet: View {
+    @EnvironmentObject private var state: AppState
+    @State var staged: StagedTransactionImport
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Review staged import").font(.title2.weight(.semibold))
+            Text("\(staged.sourceName) → \(staged.account.name) (\(staged.sourceType))")
+                .font(.headline)
+            if let range = staged.dateRange {
+                Text("Date range: \(range.lowerBound, format: .dateTime.month(.abbreviated).day().year()) – \(range.upperBound, format: .dateTime.month(.abbreviated).day().year())")
+                    .environment(\.timeZone, .gmt)
+                    .font(.callout)
+                    .foregroundStyle(ShepherdPalette.secondary)
+            }
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+                GridRow {
+                    Text("Parsed: \(staged.parsedCount)")
+                    Text("New: \(staged.newCount)")
+                    Text("Duplicates: \(staged.duplicateCount)")
+                    Text("Conflicts: \(staged.conflictCount)")
+                    Text("Skipped: \(staged.skippedCount)")
+                }
+                .monospacedDigit()
+                .font(.callout.weight(.medium))
+            }
+            .shepherdPanel(padding: 12)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Sign interpretation: \(staged.signInterpretation)")
+                Text("Posted net movement: \(staged.netMovement.currency)")
+                Text(staged.balanceEffect)
+            }
+            .font(.callout)
+            .foregroundStyle(ShepherdPalette.secondary)
+
+            if !staged.conflicts.isEmpty {
+                Divider()
+                Text("Resolve \(staged.conflicts.count) conflicting item(s)").font(.headline)
+                List(staged.conflicts.indices, id: \.self) { index in
+                    let conflict = staged.conflicts[index]
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(conflict.reason.label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text("Existing: \(conflict.existing.merchant) · \(conflict.existing.amount.currency)")
+                                Text(conflict.existing.postedAt, format: .dateTime.month(.abbreviated).day().year())
+                                    .environment(\.timeZone, .gmt)
+                                    .font(.caption)
+                                    .foregroundStyle(ShepherdPalette.secondary)
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing) {
+                                Text("Incoming: \(conflict.incoming.merchant) · \(conflict.incoming.amount.currency)")
+                                Text(conflict.incoming.postedAt, format: .dateTime.month(.abbreviated).day().year())
+                                    .environment(\.timeZone, .gmt)
+                                    .font(.caption)
+                                    .foregroundStyle(ShepherdPalette.secondary)
+                            }
+                        }
+                        .font(.callout)
+                        Picker("Resolution", selection: $staged.conflicts[index].resolution) {
+                            ForEach(ImportConflictResolution.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(height: 200)
+            }
+
+            if staged.newCount == 0 && staged.replacedCount == 0 {
+                Text("All parsed rows already match existing transactions or are set to skip. Nothing will be modified.")
+                    .font(.callout)
+                    .foregroundStyle(ShepherdPalette.secondary)
+            }
+
+            HStack {
+                Button("Cancel") { state.stagedImport = nil }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Commit import") {
+                    Task { await state.commitStagedImport(staged) }
+                }
+                .buttonStyle(ShepherdActionStyle())
+                .disabled(staged.newCount == 0 && staged.replacedCount == 0)
+            }
+        }
+        .padding(24)
+        .frame(width: 620)
     }
 }
 

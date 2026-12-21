@@ -13,7 +13,7 @@
 | Dashboard | Review recorded balances and cash flow. Set a checking or savings balance manually. |
 | Transactions | Import bank and brokerage CSV files. Search by merchant or category. |
 | Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. |
-| Analyst | Get a plain-English answer from local Qwen and expand the underlying data or read-only SQL. |
+| Analyst | Choose an installed local model, get a plain-English answer and expand the underlying data or read-only SQL. |
 | Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. |
 
 ## Optional Gmail connection
@@ -65,13 +65,24 @@ Use macOS 14 or later and Xcode with Swift 6 and support for Xcode 16 project fi
    ```
 
 3. Let Xcode resolve dependencies, then press **⌘R**. Choose **Unlock** and use Touch ID or your Mac password. A local ad hoc signature can cause Keychain error `-34018`.
-4. Optional for Analyst only, install [Ollama](https://ollama.com), run `ollama pull qwen3.5:9b`, and start the local service. The analyst sends your question and schema to `127.0.0.1:11434`. A retry can include the previous query and SQLite diagnostic. For nonempty results, Qwen receives the question, executed SQL and up to 50 result rows (8 KB) locally to write the answer. Partial summaries are labeled. Check the generated SQL and results before relying on them.
+4. To use Analyst, start [Ollama](https://ollama.com) on this Mac. If needed, install the initial default with `ollama pull qwen3.5:9b`. In **Analyst → Ask Shepherd**, choose an installed **Local model**. Shepherd remembers the choice on this Mac. Use **Refresh models** after starting Ollama or changing installed models. If the saved model is missing, select another or reinstall it. Shepherd never downloads or switches models automatically. If a larger model cannot load, free memory or select a smaller model.
+
+Press **⌘Return** or **Ask**. The model shown with the answer handles SQL, any repair and the plain-English summary. Changing the picker affects the next question. Merchant classification keeps its separate `qwen3.5:9b` default. Choose **Fast**, **Balanced**, or **Deep Analysis** to set local context, timeout and idle-unload defaults for the selected model; these controls do not expand data access. Expand **Runtime controls and diagnostics** to edit those limits and an answer-voice preference. It reports loaded local-model memory when Ollama makes it available and clearly labels unavailable token metrics. Use **Stop** to cancel a slow question: the draft and selected model remain intact, and a late local reply is discarded.
+
+The analyst sends your question and the approved schema to `127.0.0.1:11434`. A separate read-only SQLCipher connection allows one SELECT over approved fields in accounts, posted transactions, holdings and categories. Import source IDs, account links, private tables and schema inspection are excluded. A malformed query can get one repair with generic guidance. Stop interrupts a running ledger query.
+
+Each read has a two-second budget and a five-million SQLite instruction budget, checked during execution. **View data** retains up to 500 complete rows within 128 KiB of JSON. If the result exceeds either limit, Shepherd labels it partial and skips the model summary. Ask for a total or narrow the date range. An unavailable value (NULL) is distinct from zero and from no matching rows.
+
+For summaries, the selected local model receives the question, executed SQL and up to 50 whole rows within 8,000 bytes of JSON. Sampled summaries are labeled. These limits apply in every runtime mode. Check **View SQL** for filters and any model-selected LIMIT before relying on an answer.
+
+Conversations and per-turn evidence (**View data** and **View SQL**) are saved in the encrypted database with your ledger, isolated per thread with no automatic cross-chat memory. Use the **Conversations** sidebar (or sheet in narrow windows) to start a **New chat**, search, rename, delete, or **Retry** a turn. Follow-up questions resolve dates and filters within the active thread’s bounded context and ask for clarification when a purchase, period, or referent is ambiguous. When the ledger changes after a turn ran, Shepherd marks that turn as potentially stale until you retry it.
 
 **Upgrading an existing installation?** Keep the original signing team and bundle identifier to preserve Keychain access. The app still uses the internal name `LocalFinanceApp` for its storage and key identity.
 
 ## Import a statement
 
-- **Transactions → Import CSV** lets you choose a CSV format, account, and file. Choose **Bank** for transaction dates and debit/credit columns, **Posted activity** for posting dates and amounts, or **Brokerage** for activity with run dates. Use a consistent account name for repeat imports. Only use posted transactions. Check for duplicates across overlapping exports. Transaction imports leave balances unchanged.
+- **Transactions → Import CSV** lets you choose a CSV format, account, and file. Choose **Bank** for transaction dates and debit/credit columns, **Posted activity** for posting dates and amounts, or **Brokerage** for activity with run dates. Before writing, Shepherd stages the import to show parsed, new, duplicate, conflicting, and skipped counts, the date range, sign interpretation, and net posted movement, and lets you resolve overlapping or conflicting rows. Commits are atomic and can be rolled back later from **Reconcile → Import History**. Use a consistent account name for repeat imports. Only use posted transactions. Transaction imports leave balances unchanged.
+- **Transactions → Reconcile** reviews detected cross-account transfer and credit card payment candidates (including cross-month, competing, fee-adjusted, split, and one-sided items), lets you approve, reject, or undo transfer flags atomically while preserving prior flags, and lets you record dated balance observations (with explicit signed vs. positive-debt conventions) to compare opening balance plus posted movements against closing balance. Discrepancies stay visible without automatic balancing entries, pending transactions are excluded, and brokerage valuation changes are separated from cash flows.
 - **Show Inbox in Finder** opens `~/Library/Application Support/LocalFinanceApp/Inbox/`. The app watches this folder after unlock. Wait for each file to finish copying, then select it and confirm the import. Original files stay in place and remain readable outside the encrypted database.
 - **Portfolio → Import positions or trades** expects a complete USD Positions export. Select and verify each account separately. Import replaces its previous holdings and sets its balance to the sum of exported values, including cash positions. An incomplete export or omitted liabilities can make this differ from the brokerage balance.
 
@@ -126,6 +137,8 @@ If you lose the original key and cannot decrypt a matching key backup, the datab
 ## Tests
 
 Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, and read-only queries.
+
+To check an installed local model with a fictional account, run `TEST_LOCAL_QWEN=1 TEST_QWEN_MODEL=qwen3.5:9b swift test --build-system native --filter AnalystTests.testLocalQwenWithSyntheticAccount`. Substitute the exact installed tag to check another model.
 
 Portfolio tests use synthetic data by default. Run `SHEPHERD_MARKET_SMOKE=1 swift test --build-system native --filter MarketDataTests` to check the providers with your own comma-separated `SHEPHERD_MARKET_SYMBOLS` (two overlapping funds first, then equities).
 

@@ -9,6 +9,10 @@ final class AppState: ObservableObject {
     @Published var transactions: [Transaction] = []
     @Published var holdings: [Holding] = []
     @Published var portfolio = PortfolioData()
+    @Published var balanceObservations: [BalanceObservation] = []
+    @Published var transferCandidates: [TransferCandidate] = []
+    @Published var importBatches: [ImportBatchRecord] = []
+    @Published var stagedImport: StagedTransactionImport?
     @Published var marketStatus: String?
     @Published private(set) var refreshingMarket = false
     @Published var errorMessage: String?
@@ -26,6 +30,9 @@ final class AppState: ObservableObject {
             transactions = try await database.fetchTransactions()
             pending = try await database.pendingReviews()
             holdings = try await database.fetchHoldings()
+            balanceObservations = try await database.fetchBalanceObservations()
+            transferCandidates = try await database.syncTransferCandidates()
+            importBatches = try await database.fetchImportBatches()
             await loadPortfolio()
             isUnlocked = true
             do { try inbox.start { [weak self] in self?.refreshInbox() } } catch { errorMessage = "Unable to watch Inbox: \(error.localizedDescription)" }
@@ -44,7 +51,15 @@ final class AppState: ObservableObject {
 
     func refreshInbox() { do { inboxFiles = try inbox.files() } catch { errorMessage = "Unable to read Inbox: \(error.localizedDescription)" } }
     func refresh() async {
-        do { accounts = try await database.fetchAccounts(); transactions = try await database.fetchTransactions(); pending = try await database.pendingReviews(); holdings = try await database.fetchHoldings() } catch { errorMessage = error.localizedDescription }
+        do {
+            accounts = try await database.fetchAccounts()
+            transactions = try await database.fetchTransactions()
+            pending = try await database.pendingReviews()
+            holdings = try await database.fetchHoldings()
+            balanceObservations = try await database.fetchBalanceObservations()
+            transferCandidates = try await database.syncTransferCandidates()
+            importBatches = try await database.fetchImportBatches()
+        } catch { errorMessage = error.localizedDescription }
     }
     func saveCreditUnionBalance(name: String, kind: AccountKind, balance: Decimal, existingID: UUID?) async throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -58,7 +73,21 @@ final class AppState: ObservableObject {
             account = Account(name: trimmed, institution: "Bank", kind: kind, balance: balance)
         }
         account.balance = balance
-        try await database.save(accounts: [account]); await refresh(); notice = "Account balance saved. Update it when it changes; it is not synced automatically."
+        try await database.save(accounts: [account])
+        let observation = BalanceObservation(
+            accountID: account.id,
+            effectiveDate: Date(),
+            cutoffBoundary: .endOfDay,
+            rawAmount: balance,
+            accountKind: account.kind,
+            debtConvention: .signed,
+            currency: "USD",
+            sourceKind: .manual,
+            provenance: "Manual balance entry"
+        )
+        try await database.saveBalanceObservation(observation)
+        await refresh()
+        notice = "Account balance saved. Update it when it changes; it is not synced automatically."
     }
     private func checkLegacyName(_ name: String, matched: Bool) throws {
         if !matched && accounts.contains(where: {
@@ -87,6 +116,114 @@ final class AppState: ObservableObject {
             let summary = matched > 0 ? " Matched \(matched) pending." : ""
             notice = "Imported \(added) of \(parsed.count) transactions.\(summary) Previously imported rows were skipped. The original file remains unchanged."
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func stageCSV(url: URL, institution: String, format: String, accountName: String, kind: AccountKind, bank: BankCSVParser = BankCSVParser()) async {
+        do {
+            let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw CSVError.invalid("Enter an account name.") }
+            let matches = accounts.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame && $0.institution == institution }
+            guard matches.count <= 1 else { throw CSVError.invalid("More than one account has this name. Choose a unique name.") }
+            try checkLegacyName(name, matched: !matches.isEmpty)
+            let isNew = matches.isEmpty
+            let account = matches.first ?? Account(name: name, institution: institution, kind: kind, balance: 0)
+            let parser: any TransactionParser
+            switch format {
+            case "Bank": parser = bank
+            case "Credit union": parser = CreditUnionParser()
+            case "Brokerage": parser = BrokerageCSVParser()
+            default: throw CSVError.invalid("Choose a CSV format.")
+            }
+            let parsed = try parser.parse(url, accountID: account.id)
+            guard !parsed.isEmpty else { throw CSVError.invalid("The export contains no transactions.") }
+            let fingerprint = (try? ImportStagingEngine.fileFingerprint(for: url)) ?? ""
+            let signDescription: String
+            if format == "Bank" && bank.reverseSign {
+                signDescription = "Reversed CSV sign: positive charges stored as outflows (-)."
+            } else {
+                signDescription = "Standard signed ledger: negative = outflow, positive = inflow."
+            }
+            stagedImport = try await database.stageTransactionImport(
+                account: account,
+                isNewAccount: isNew,
+                parsed: parsed,
+                sourceType: format,
+                sourceName: url.lastPathComponent,
+                fileFingerprint: fingerprint,
+                signInterpretation: signDescription
+            )
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func commitStagedImport(_ staged: StagedTransactionImport) async {
+        do {
+            let outstanding = Set(pending.map(\.id))
+            let batch = try await database.commitStagedImport(staged)
+            stagedImport = nil
+            await refresh()
+            let matched = outstanding.subtracting(pending.map(\.id)).count
+            let summary = matched > 0 ? " Matched \(matched) pending." : ""
+            notice = "Imported \(batch.newCount) new, replaced \(staged.replacedCount), skipped \(batch.skippedCount) (\(batch.duplicateCount) duplicates) from \(batch.sourceName).\(summary) Account balance remains unchanged."
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func rollbackImportBatch(_ batchID: UUID) async {
+        do {
+            try await database.rollbackImportBatch(id: batchID)
+            await refresh()
+            notice = "Import batch rolled back. Previously linked pending items were reopened."
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func recordBalanceObservation(
+        account: Account,
+        effectiveDate: Date,
+        cutoffBoundary: CutoffBoundary,
+        rawAmount: Decimal,
+        debtConvention: DebtSignConvention,
+        currency: String = "USD",
+        provenance: String = "Manual statement observation"
+    ) async throws {
+        let observation = BalanceObservation(
+            accountID: account.id,
+            effectiveDate: effectiveDate,
+            cutoffBoundary: cutoffBoundary,
+            rawAmount: rawAmount,
+            accountKind: account.kind,
+            debtConvention: debtConvention,
+            currency: currency,
+            sourceKind: .manual,
+            provenance: provenance
+        )
+        try await database.saveBalanceObservation(observation)
+        await refresh()
+    }
+
+    func resolveTransferCandidate(id: UUID, decision: TransferCandidateStatus) async {
+        do {
+            try await database.resolveTransferCandidate(id: id, decision: decision)
+            await refresh()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func resetLedgerData() async {
+        do {
+            try await database.resetLedgerData()
+            accounts = []
+            transactions = []
+            pending = []
+            holdings = []
+            portfolio = PortfolioData()
+            balanceObservations = []
+            transferCandidates = []
+            importBatches = []
+            stagedImport = nil
+            marketStatus = nil
+            notice = "All accounts, transactions, holdings, reconciliation records, and saved conversations have been cleared."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
     func importPositions(_ snapshot: BrokeragePositionsSnapshot, institution: String, accountName: String, kind: AccountKind) async throws {
         let name = accountName.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,0 +1,98 @@
+# Shepherd • Implementation record
+
+[Roadmap](ROADMAP.md) · [Spec](SPEC.md) · [Prompts](PROMPTS.md)
+
+**Next chat** — [06 · Shared financial calculations](PROMPTS.md#phase-06). Phases 01–05 are verified. Start Phase 06 by turning the numeric reference fixtures in SPEC section 2 into pure Swift calculation tests and services.
+
+## Phase tracker
+
+Update the row after each chat. Use Planned, In progress, Blocked, Verified or Deferred. Replace the next-chat line above with the exact resume or next phase link. A verified phase needs acceptance evidence below.
+
+| Prompt | Phase | State | Remaining work or evidence |
+|---|---|---|---|
+| [01](PROMPTS.md#phase-01) | Local model selection | Verified | Offline suite, Mac build, synthetic UI and live 9B passed. 27B initially lacked memory, then loaded but timed out after 180 seconds. |
+| [02](PROMPTS.md#phase-02) | Runtime controls and diagnostics | Verified | Offline runtime fakes, full suite and unsigned Debug Mac build passed. Live Ollama remains opt-in. |
+| [03](PROMPTS.md#phase-03) | Bounded read-only queries | Verified | Encrypted boundary tests, analyst regressions, full offline suite and unsigned Debug Mac build passed. |
+| [04](PROMPTS.md#phase-04) | Saved conversations and follow-ups | Verified | Encrypted migration v8, follow-up resolution, context trimming, full offline suite (89 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
+| [05](PROMPTS.md#phase-05) | Import integrity and reconciliation | Verified | Encrypted migration v9, staged import/rollback, observations, transfer review, full offline suite (95 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
+| [06](PROMPTS.md#phase-06) | Shared financial calculations | Planned | — |
+| [07](PROMPTS.md#phase-07) | Dashboard and date ranges | Planned | — |
+| [08](PROMPTS.md#phase-08) | Verified financial tools and review consent | Planned | — |
+| [09](PROMPTS.md#phase-09) | Approved memory and change proposals | Planned | — |
+| [10](PROMPTS.md#phase-10) | Multi-step investigations | Planned | — |
+| [11](PROMPTS.md#phase-11) | Interactive charts and reports | Planned | — |
+| [12](PROMPTS.md#phase-12) | Goals and scenario planning | Planned | — |
+| [13](PROMPTS.md#phase-13) | Transaction intelligence and reviews | Planned | — |
+| [14](PROMPTS.md#phase-14) | Optional public research | Planned | — |
+| [15](PROMPTS.md#phase-15) | Evaluation and private feedback | Planned | — |
+| [16](PROMPTS.md#phase-16) | Broader statement support | Planned | — |
+| [17](PROMPTS.md#phase-17) | Integrated local runtime | Planned | — |
+| [18](PROMPTS.md#phase-18) | Dedicated Shepherd model | Planned | — |
+| [19](PROMPTS.md#phase-19) | Mac distribution readiness | Planned | — |
+| [20](PROMPTS.md#phase-20) | Future paired Mac and mobile prototype | Deferred | — |
+
+## Handoff template
+
+Append an entry each session. Keep it short enough for the next chat to read. No personal records, secrets or real model prompts.
+
+- Date, phase, state and revision if available
+- Delivered behaviour and changed files
+- Decisions, defaults changed and reasons
+- Schema changes, compatibility and recovery notes
+- Tests, build and manual checks with actual outcomes
+- Remaining acceptance gaps or blockers
+- Next prompt link and first action
+
+## Session history
+
+Planning baseline at `2f68c6c`. The user prioritized a functional Mac application. Mobile work is deferred. Preserve any local edits seen when starting a phase.
+
+### 2026-12-20 · Phase 01 · Verified against 2f68c6c plus local edits
+
+- `QwenClient.swift`, `SQLAnalystService.swift` and `AnalystChatView.swift` add injectable loopback discovery, refresh, manual selection and a model label tied to the submitted turn. The same tag handles SQL, repair and prose. Redirects, remote metadata and mismatched responses are rejected. Missing models and offline service leave the draft intact.
+- Only the chosen tag is saved in UserDefaults under `analyst.selectedModel`. Initial selection and independent classifier default remain `qwen3.5:9b`. No migration, identity change, new download or chat storage. Preserved existing app and xcconfig edits. README covers operation and synthetic smoke tests.
+- `AnalystTests.swift` and `ShepherdUITests.swift` cover two fake models, persistence, repair, summary, empty results, unavailable and restored discovery, remote aliases, mismatched identity and failure cleanup. Focused run passed 10 with 1 opt-in skip. `swift test --build-system native` passed 70 with 2 opt-in skips (local Qwen and live markets), zero failures. Unsigned Debug Xcode Mac build and `git diff --check` passed.
+- Temporary SwiftUI host with fictional data verified Command-Return, a plain-English answer labeled with its model and expanded View data and View SQL. Offline and empty states were exercised through session tests. No real ledger or Keychain unlock.
+- Both Qwen sizes were discovered. Separate live synthetic checking balance test returned 425 on `qwen3.5:9b`. Ollama repeatedly rejected `qwen3.8:27b` for insufficient memory (18.1 GiB required, 17.3 GiB available). Verified the specific error with no fallback. Successful 27B inference remains unverified. Retry the README smoke test with that tag on a Mac with enough free memory.
+- Next eligible prompt is [02](PROMPTS.md#phase-02). Review provider and session boundaries before adding runtime controls. No Phase 02 work started.
+
+### 2026-12-20 · Phase 01 follow-up · Ollama connection reporting
+
+After restarting Ollama the available GPU budget rose to 19.5 GiB and 27B loaded. Its fictional account request timed out even after 180 seconds. Released 27B from memory. The same 9B check passed in 3.18 seconds. No saved selection or system setting changed.
+
+QwenClient now distinguishes timeout, interruption and connection refusal and allows 180 seconds for non-streaming generation. AnalystTests covers timeout versus offline. Full suite passed 71 with 2 opt-in skips, unsigned Debug Mac build passed. Live 27B answers remain unverified. Phase 02 remains pending.
+
+### 2026-12-21 · Phase 02 · Verified against current local edits
+
+- Added local-only runtime configuration for the selected analyst model: Fast, Balanced and Deep Analysis defaults, bounded editable context (256–32,768), timeout (5–600 seconds), idle unload (up to one hour) and a per-model answer-voice preference. These settings are stored only in UserDefaults and never change ledger scope, selected tag, classifier configuration, provider or permissions.
+- `LocalModelProvider` now exposes request configuration, optional capability/status reporting and idle unload. `QwenClient` continues to enforce loopback and local aliases, sends the configured context and timeout to Ollama, reports `/api/ps` loaded memory when observable, and releases a model with an empty local unload request. Structured JSON remains non-streaming and is buffered until decoded.
+- The analyst now reports query generation, repair, ledger read and summary progress, elapsed request time, available runtime state and honest unavailable usage metrics. Stop cancels the owned task, restores the composer immediately, preserves the draft and selection, and uses a request token to discard a delayed provider reply. Memory refusal, timeout, offline and interruption messages remain distinct; no fallback model is used.
+- `AnalystTests` adds fake runtime coverage for Fast-mode persistence and bounds, loaded-memory diagnostics, idle unload and a cancellation-ignoring provider. Existing fakes cover 27B insufficient-memory and timeout/stall outcomes, discovery, offline handling and SQL repair. `swift test --build-system native` passed 76 tests with 2 opt-in skips (live Qwen and live markets); focused AnalystTests passed 13 with 1 opt-in skip. Unsigned Debug macOS build and `git diff --check` passed.
+- No database migration or storage identity change. Live 9B and 27B checks were not rerun: `TEST_LOCAL_QWEN=1` remains deliberately opt-in, and a successful 27B answer is not a phase prerequisite. Manual check: unlock fictional data, select each mode and expand Runtime controls; ask, observe progress, then Stop and confirm the draft/model remain before retrying. Next eligible prompt is [03](PROMPTS.md#phase-03).
+
+### 2026-12-21 · Phase 03 · Verified against 2f68c6c plus local edits
+
+- `DatabaseManager.swift` delegates analyst reads to `LedgerReader.swift`. A dedicated read-only SQLCipher queue enforces one SELECT, approved columns and functions, and denies virtual tables. The prompt uses the same allowlist. Excluded transaction sourceID as import provenance. No migration, key, recovery, writer or storage identity changes.
+- Chose 2 seconds and 5 million SQLite VM instructions per query, checked every 1,000 instructions plus cancellation and deadline checks during row processing. Retain 500 complete rows at most within 128 KiB of JSON for inspection. These bounds allow more evidence than the independent 50-row, 8,000-byte summary sample. SQL aggregates run before sampling. Stop interrupts active database work.
+- `SQLAnalystService.swift` labels partial reads without extrapolating, distinguishes empty results, NULL and zero, and allows one generic repair for invalid SQL without forwarding SQLite diagnostics or retrying identical SQL. README documents limits and recovery.
+- `LedgerReaderTests.swift` and `DatabaseTests.swift` cover encrypted fixtures, private tables and columns, joins, subqueries, forbidden operations, aggregate accuracy over 600 rows, byte and row boundaries, repair, cancellation, time and work limits and reuse after interruption. Focused analyst, UI session, database and reader run had 22 passes and one opt-in skip. `swift test --build-system native` had 80 passes, two opt-in skips (live Qwen and markets) and zero failures. Unsigned Debug macOS Xcode build and `git diff --check` passed.
+- No live model or interactive window check this session. Existing SwiftUI presentation is unchanged. Manual smoke check with fictional data — compare an account count with View data and View SQL, request over 500 rows, then Stop a slow question and retry. Next eligible prompt is [04](PROMPTS.md#phase-04). No Phase 04 implementation started.
+
+### 2026-12-21 · Phase 04 · Verified against current local edits
+
+- Added `ConversationContext.swift` (`ConversationThread`, `ConversationTurn`, `ConversationScope`, `ConversationScopeResolver`, `ConversationContextBuilder`, `ConversationStore`) and additive encrypted migration `v8_analyst_conversations` in `DatabaseManager.swift` (`analyst_threads`, `analyst_turns` with `ON DELETE CASCADE`, and `analyst_ledger_state` updated via triggers on `accounts`, `transactions`, `holdings`, and `categories`). `LedgerReader` continues to deny access to all conversation and revision tables.
+- Extended `SQLAnalystService.swift` with `answerTurn(question:context:progress:)` supporting bounded current-thread history, resolved scope summaries (preserving category, year, and period intervals across follow-ups and comparisons), and explicit `clarification` responses before running SQL when an affordability/purchase or dangling follow-up lacks material context. Preserved `answer(question:progress:)` compatibility and kept no automatic cross-chat memory.
+- Extended `AnalystSession` and `AnalystChatView.swift` with a collapsible conversations sidebar (switching to a sheet below 740 pt width), ordered turns retaining per-turn evidence (`View data` and `View SQL`), New chat, Rename, Search, Delete (cascading and cancelling active work without cross-thread leakage), per-turn Retry, and stale-answer warnings when `ledgerRevision` advances after a turn. Updated `README.md`.
+- Added Phase 04 tests in `DatabaseTests.swift`, `LedgerReaderTests.swift`, `AnalystTests.swift`, and `ShepherdUITests.swift` covering pre-v8 encrypted upgrade, cascade deletion, raw-file encryption, November groceries -> October -> Compare those -> fresh New chat sequence, ambiguous affordability clarification, encrypted relaunch, stale detection and retry, tight context trimming, mid-flight thread deletion, and wide/narrow `AnalystChatView` layout.
+- Focused run (`AnalystTests|LedgerReaderTests|DatabaseTests|ShepherdUITests`) passed 29 with 1 opt-in skip (`testLocalQwenWithSyntheticAccount`). Full `swift test --build-system native` passed 87 with 2 opt-in skips (live Qwen and live markets), 0 failures (89 total executed). Unsigned Debug macOS Xcode build (`BUILD SUCCEEDED`), `git diff --check`, and `python3 scripts/scan_secrets.py --worktree` passed.
+- Live Ollama interactive multi-turn behavior was not run (`TEST_LOCAL_QWEN=1` remains opt-in). Next eligible prompt is [05](PROMPTS.md#phase-05). No Phase 05 implementation started.
+
+### 2026-12-21 · Phase 05 · Verified against current local edits
+
+- Added `ImportReconciliation.swift` (`DebtSignConvention`, `BalanceObservation`, `BalanceReconciliationEngine`, `TransferCandidateDetector`, `ImportStagingEngine`) and additive encrypted migration `v9_import_reconciliation` in `DatabaseManager.swift` (`import_batches`, `import_batch_items`, `balance_observations`, `transfer_candidates`). All new tables stay outside `LedgerReader.columns`.
+- Extended `DatabaseManager` and `AppState` with staged CSV import analysis (`parsed`, `new`, `duplicate`, `conflicting`, `skipped`, date range, sign summary, balance effect), conflict review (`skip`, `replaceExisting`, `importAsNew`), atomic batch commits, and reversible `rollbackImportBatch` (removing inserted rows, restoring replaced snapshots, restoring linked transfer flags, and reopening linked pending matches). Preserved existing `importTransactions`, `applySummary`, `importBrokeragePositions`, and pending lifecycle while recording dated observations across manual balance updates, Gmail summary balances, and brokerage snapshots.
+- Extended transfer/card-payment candidate detection (`internalTransfer`, `cardPayment`, `loanPayment`, `missingLeg`) across owned accounts including cross-month, competing, fee-adjusted, split-payment, and one-sided cases with atomic Approve/Reject/Undo preserving prior `isTransfer` flags. Implemented `BalanceReconciliationEngine` with explicit debt sign conventions (preserving overpayments without double negation), pending exclusion, transfer-leg inclusion, missing-period warnings, candidate discrepancy causes, and separated brokerage valuation changes.
+- Updated `TransactionsView.swift` (`StagedImportReviewSheet` and **Reconcile** action), `DashboardView.swift` (unresolved transfer review banner), `ReconciliationView.swift` (Transfers & Cards, Balance Intervals, Import History), and `README.md`.
+- Added `ReconciliationPhase05Tests.swift` and extended `DatabaseTests.swift`, `LedgerReaderTests.swift`, and `ShepherdUITests.swift` covering overlapping files, two identical legitimate purchases, delayed/ambiguous pending links, cross-month/one-sided/competing/split/fee transfers and reversible approval, debt signs/overpayments/refunds, discrepancies, missing periods, brokerage valuation separation, atomic failure rollback, batch rollback and reimport, pre-v9 encrypted upgrade, and `LedgerReader` isolation.
+- Full `swift test --build-system native` passed 93 with 2 opt-in skips (live Qwen and live markets), 0 failures (95 total executed). Unsigned Debug macOS Xcode build (`BUILD SUCCEEDED`), `git diff --check`, and `python3 scripts/scan_secrets.py --worktree` passed.
+- Interactive signed macOS window verification remains a manual check. Next eligible prompt is [06](PROMPTS.md#phase-06). No Phase 06 implementation started.

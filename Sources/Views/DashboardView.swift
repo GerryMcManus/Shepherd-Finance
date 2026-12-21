@@ -5,6 +5,7 @@ struct DashboardView: View {
     @EnvironmentObject private var state: AppState
     @Binding var selection: FinanceSection
     @State private var showingPending = false
+    @State private var showingReconciliation = false
     @State private var balanceSheet = false
     @State private var refreshing = false
 
@@ -60,6 +61,24 @@ struct DashboardView: View {
                         }.monospacedDigit().shepherdPanel()
                     }.buttonStyle(.plain)
                 }
+                let unresolvedTransfers = TransferCandidateDetector.summarizeUnresolved(
+                    candidates: state.transferCandidates,
+                    transactions: state.transactions
+                )
+                if unresolvedTransfers.pendingReviewCount > 0 {
+                    Button { showingReconciliation = true } label: {
+                        HStack {
+                            Label("Transfers & card payments to review (\(unresolvedTransfers.pendingReviewCount))", systemImage: "arrow.left.arrow.right.circle")
+                            Spacer()
+                            Text("Unresolved out \(unresolvedTransfers.unresolvedOutflowImpact.currency)")
+                                .foregroundStyle(.orange)
+                            Image(systemName: "chevron.right")
+                        }
+                        .monospacedDigit()
+                        .shepherdPanel()
+                    }
+                    .buttonStyle(.plain)
+                }
                 if state.accounts.isEmpty && state.transactions.isEmpty {
                     getStarted
                 } else {
@@ -72,6 +91,7 @@ struct DashboardView: View {
             .padding(26)
         }
         .sheet(isPresented: $showingPending) { PendingView() }
+        .sheet(isPresented: $showingReconciliation) { ReconciliationView() }
         .sheet(isPresented: $balanceSheet) { CreditUnionBalanceView() }
     }
 

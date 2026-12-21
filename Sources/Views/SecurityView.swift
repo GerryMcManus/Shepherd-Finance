@@ -5,6 +5,8 @@ struct SecurityView: View {
     @EnvironmentObject private var state: AppState
     @State private var password = ""
     @State private var confirmation = ""
+    @State private var confirmingReset = false
+    @State private var resetting = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
@@ -46,8 +48,44 @@ struct SecurityView: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(maxWidth: 560, alignment: .leading)
                 .shepherdPanel(padding: 24)
+
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "trash")
+                            .foregroundStyle(.red)
+                            .font(.title2)
+                            .frame(width: 40, height: 40)
+                            .background(Color.red.opacity(0.1), in: Circle())
+                        Text("Reset ledger data").font(.title2.weight(.semibold))
+                    }
+                    Text("Clear all accounts, transactions, pending items, holdings, reconciliation records, and saved Analyst conversations so you can start over with fresh test imports. Your database encryption key and Gmail connection stay intact.")
+                        .foregroundStyle(ShepherdPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(role: .destructive) {
+                        confirmingReset = true
+                    } label: {
+                        Label(resetting ? "Clearing…" : "Clear accounts & reset database…", systemImage: "trash")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .disabled(resetting || (state.accounts.isEmpty && state.transactions.isEmpty && state.holdings.isEmpty && state.pending.isEmpty && state.importBatches.isEmpty))
+                }
+                .frame(maxWidth: 560, alignment: .leading)
+                .shepherdPanel(padding: 24)
             }
             .padding(26)
+        }
+        .alert("Clear all accounts and reset database?", isPresented: $confirmingReset) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear accounts & reset", role: .destructive) {
+                resetting = true
+                Task {
+                    defer { resetting = false }
+                    await state.resetLedgerData()
+                }
+            }
+        } message: {
+            Text("This removes all accounts, transactions, holdings, balance observations, transfer reviews, import history, and saved Analyst threads from your encrypted database. This cannot be undone.")
         }
     }
     @MainActor private func exportBackup() async {
