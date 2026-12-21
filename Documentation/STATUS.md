@@ -2,7 +2,7 @@
 
 [Roadmap](ROADMAP.md) · [Spec](SPEC.md) · [Prompts](PROMPTS.md)
 
-**Next chat** — [11](PROMPTS.md#phase-11). Phases 01–10 are verified. Before starting, do the short manual check in the last entry.
+**Next chat** — [10B](PROMPTS.md#phase-10b). Phases 01–10 are verified. Before starting, do the short manual check in the last entry.
 
 ## Phase tracker
 
@@ -20,6 +20,7 @@ Update the row after each chat. Use Planned, In progress, Blocked, Verified or D
 | [08](PROMPTS.md#phase-08) | Verified financial tools and review consent | Verified | Seven typed tools on the dashboard’s services, answer checks, one-time review approval, encrypted migration v10, full offline suite (164 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [09](PROMPTS.md#phase-09) | Approved memory and change proposals | Verified | Typed previews with Apply, stale checks and undo, encrypted memory manager, migration v11, full offline suite (204 tests, 3 opt-in skips), and unsigned Debug Mac build passed. |
 | [10](PROMPTS.md#phase-10) | Multi-step investigations | Verified | Bounded coordinator, one-off detection, date-limited custom reads, step approvals, stop and continue, evidence panel, migration v12, 22 new tests (1 opt-in), full offline suite, unsigned Debug Mac build and a live 9B check passed. |
+| [10B](PROMPTS.md#phase-10b) | Conversational answers | Planned | Added 2026-12-21. Shepherd should chat, not just look things up. |
 | [11](PROMPTS.md#phase-11) | Interactive charts and reports | Planned | — |
 | [12](PROMPTS.md#phase-12) | Goals and scenario planning | Planned | — |
 | [13](PROMPTS.md#phase-13) | Transaction intelligence and reviews | Planned | — |

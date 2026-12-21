@@ -208,6 +208,26 @@ Do not expose hidden reasoning or permit the model to bypass the executor. Keep 
 Use fictional fixtures, temporary databases and offline tests. Protect secrets and user data. Follow the spec’s completion standard. Run focused tests and swift test --build-system native, and build the Mac app for UI or target changes. Fix regressions you introduce. Update Documentation/STATUS.md with evidence, decisions, gaps and the next eligible prompt. Report the files changed, verification results, untested items and a short manual check. Stop at this phase.
 ```
 
+## Phase 10B
+
+### Conversational answers
+
+```text
+Implement Shepherd Finance phase 10B only — Conversational answers. Work in this repository and deliver working code, tests and documentation.
+
+Read Documentation/STATUS.md, Documentation/SPEC.md, phase 10B in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (10). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
+
+Goal — Talk with Shepherd like a chatbot while every number stays verified.
+
+Make the selected model write every reply in its own words from the evidence the tools return. When the router recognizes a question, it still chooses the tool; it no longer writes the reply. Give the model a tool-calling loop that runs through the phase 10 executor, so one turn can read several tools within the existing read budget, repeat checks and approvals. Answer open questions such as “How am I doing?” or “Anything I should look at?” from the overview plus a few targeted reads. Carry the conversation: “why?”, “what about groceries?”, “is that normal?”, “no, I meant last year” and references to earlier answers resolve against prior turns and their evidence. Answer greetings, thanks and questions about Shepherd itself without reading the ledger. Ask a natural clarifying question instead of refusing, and say plainly when the ledger can’t answer. Point out data problems, such as pay filed as spending, in plain words. Check every amount, percentage, count and date in the reply against the turn’s evidence. Allow formatting differences. Derived figures, such as a difference or a percentage change, are allowed only when Swift calculated them. If the check fails, regenerate once with the specific problem. If it fails again, show the verified template answer and a short note that Shepherd’s own wording was replaced. Stream the wording only if numbers stay hidden until they pass the check; otherwise show the reply once it has passed. Follow the spec’s tone rules and approved voice memories. Keep replies short by default. Keep the template answers as the fallback and as an optional Brief answers setting.
+
+Acceptance — Script a fictional conversation of at least eight turns that includes a greeting, an open question, a “why?” follow-up, a reference to an earlier month, a correction, a question that needs no data and one the ledger can’t answer. Test invented, rounded and misattributed numbers, derived figures, numbers in a merchant name, instructions inside merchant names, the regenerate-then-fallback path, cancellation during the tool loop and the read budget. “What month had the highest spending this year?” gets a conversational answer with the same figures as the monthly tool. Run the opt-in live 9B check and record the response time per turn. All existing tests still pass.
+
+The model never calculates or invents a figure, never bypasses the executor or approvals and never commits a change. No hosted models, persistent grants or visible private reasoning. Keep mobile and paired-Mac development deferred.
+
+Use fictional fixtures, temporary databases and offline tests. Protect secrets and user data. Follow the spec’s completion standard. Run focused tests and swift test --build-system native, and build the Mac app for UI or target changes. Fix regressions you introduce. Update Documentation/STATUS.md with evidence, decisions, gaps and the next eligible prompt. Report the files changed, verification results, untested items and a short manual check. Stop at this phase.
+```
+
 ## Phase 11
 
 ### Interactive charts and reports
@@ -215,7 +235,7 @@ Use fictional fixtures, temporary databases and offline tests. Protect secrets a
 ```text
 Implement Shepherd Finance phase 11 only — Interactive charts and reports. Work in this repository and deliver working code, tests and documentation.
 
-Read Documentation/STATUS.md, Documentation/SPEC.md, phase 11 in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (10). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
+Read Documentation/STATUS.md, Documentation/SPEC.md, phase 11 in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (10B). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
 
 Goal — Turn verified findings into useful visuals and portable reports.
 
@@ -275,7 +295,7 @@ Use fictional fixtures, temporary databases and offline tests. Protect secrets a
 ```text
 Implement Shepherd Finance phase 14 only — Optional public research. Work in this repository and deliver working code, tests and documentation.
 
-Read Documentation/STATUS.md, Documentation/SPEC.md, phase 14 in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (10). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
+Read Documentation/STATUS.md, Documentation/SPEC.md, phase 14 in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (10B). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
 
 Goal — Support sourced public context without exposing financial records.
 
@@ -295,7 +315,7 @@ Use fictional fixtures, temporary databases and offline tests. Protect secrets a
 ```text
 Implement Shepherd Finance phase 15 only — Evaluation and private feedback. Work in this repository and deliver working code, tests and documentation.
 
-Read Documentation/STATUS.md, Documentation/SPEC.md, phase 15 in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (10). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
+Read Documentation/STATUS.md, Documentation/SPEC.md, phase 15 in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (10B). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
 
 Goal — Find measurable weaknesses before investing in a custom model.
 

@@ -2,9 +2,9 @@
 
 [Product and engineering spec](SPEC.md) · [Copyable chat prompts](PROMPTS.md) · [Progress and handoffs](STATUS.md)
 
-**Phase 01 verified · Next up [Phase 02 — Runtime controls and diagnostics](PROMPTS.md#phase-02).** Milestone A is underway. Phase 02 implementation has not started.
+**Phases 01–10 verified · Next up [Phase 10B — Conversational answers](PROMPTS.md#phase-10b).** Checkpoint C is underway. See [STATUS](STATUS.md) for evidence.
 
-The live 9B test succeeded. The 27B model initially lacked memory, then loaded after an Ollama restart but timed out. Phase 02 should help users distinguish those outcomes and stop a stalled answer. A successful 27B answer is not a prerequisite. See the [test record](STATUS.md#session-history).
+Phase 10B was added after phase 10. Answers were correct but read like lookups: the model was mostly skipped and replies came from fixed sentences. 10B makes the model write every reply while Swift keeps every number verified. Later phases build on how answers work, so it comes before phase 11.
 
 Open a new coding chat in this repository and paste its block. Each prompt assumes access to the same checkout. Finish or record partial work before changing chats. If a phase needs a second session, paste the same prompt again. The status file carries the context.
 
@@ -14,14 +14,14 @@ Open a new coding chat in this repository and paste its block. Each prompt assum
 |---|---|---|
 | A · 01–04 | Pick a local model, stop an answer and follow up in a saved thread. | Confirm the model and conversation stay under user control. Numbers still depend on the existing ledger logic. |
 | B · 05–08 | Import a month, reconcile it, read the dashboard and ask for the same figures. | **First daily-use milestone.** The ledger, dashboard and chat must agree on the reference fixtures. Fix discrepancies before adding autonomy. |
-| C · 09–10 | Approve a memory or proposed edit and investigate a change over multiple steps. | Require evidence for amounts and zero unauthorized operations. This completes the core Mac harness. |
+| C · 09–10B | Approve a memory or proposed edit, investigate a change over multiple steps and hold a real conversation about your money. | Require evidence for amounts and zero unauthorized operations. This completes the core Mac harness. |
 | D · 11–15 | Create reports, explore goals, receive reviews and measure model quality. | Keep optional research switchable. Review benchmark failures before spending resources on tuning. |
 | E · 16–19 | Broaden imports and prepare independent installation. Run a separate model experiment if ready. | Verify recovery, provider licensing and test coverage before deciding whether to distribute. |
 | Future · 20 | Demonstrate a private paired-Mac request. | Explicitly reopen mobile work first. No phone work is required for the Mac milestones. |
 
 ## Phase index
 
-Numbers indicate recommended order. Dependencies indicate which phases must be complete to start independently. Phase 05 can move earlier if the ledger is the bottleneck. Phase 15 can follow 10 immediately to inform model choice. Do not run overlapping database migrations in separate chats at the same time.
+Numbers indicate recommended order. Dependencies indicate which phases must be complete to start independently. Phase 05 can move earlier if the ledger is the bottleneck. Phase 15 can follow 10B immediately to inform model choice. Do not run overlapping database migrations in separate chats at the same time.
 
 | Phase | Outcome | Depends on | New chat |
 |---|---|---|---|
@@ -35,11 +35,12 @@ Numbers indicate recommended order. Dependencies indicate which phases must be c
 | [08](ROADMAP.md#phase-08) Verified financial tools and review consent | Make chat numbers match the dashboard and control access to deeper analysis. | 04, 06, 07 | [Prompt 08](PROMPTS.md#phase-08) |
 | [09](ROADMAP.md#phase-09) Approved memory and change proposals | Personalize answers while retaining control over every change. | 08 | [Prompt 09](PROMPTS.md#phase-09) |
 | [10](ROADMAP.md#phase-10) Multi-step investigations | Explain a change across several queries with visible evidence. | 08, 09 | [Prompt 10](PROMPTS.md#phase-10) |
-| [11](ROADMAP.md#phase-11) Interactive charts and reports | Turn verified findings into useful visuals and portable reports. | 10 | [Prompt 11](PROMPTS.md#phase-11) |
+| [10B](ROADMAP.md#phase-10b) Conversational answers | Talk with Shepherd like a chatbot while every number stays verified. | 10 | [Prompt 10B](PROMPTS.md#phase-10b) |
+| [11](ROADMAP.md#phase-11) Interactive charts and reports | Turn verified findings into useful visuals and portable reports. | 10B | [Prompt 11](PROMPTS.md#phase-11) |
 | [12](ROADMAP.md#phase-12) Goals and scenario planning | Let the user explore a goal and understand uncertainty. | 09, 11 | [Prompt 12](PROMPTS.md#phase-12) |
 | [13](ROADMAP.md#phase-13) Transaction intelligence and reviews | Flag useful changes without causing background surprises. | 10, 12 | [Prompt 13](PROMPTS.md#phase-13) |
-| [14](ROADMAP.md#phase-14) Optional public research | Support sourced public context without exposing financial records. | 10 | [Prompt 14](PROMPTS.md#phase-14) |
-| [15](ROADMAP.md#phase-15) Evaluation and private feedback | Find measurable weaknesses before investing in a custom model. | 10 | [Prompt 15](PROMPTS.md#phase-15) |
+| [14](ROADMAP.md#phase-14) Optional public research | Support sourced public context without exposing financial records. | 10B | [Prompt 14](PROMPTS.md#phase-14) |
+| [15](ROADMAP.md#phase-15) Evaluation and private feedback | Find measurable weaknesses before investing in a custom model. | 10B | [Prompt 15](PROMPTS.md#phase-15) |
 | [16](ROADMAP.md#phase-16) Broader statement support | Make a new institution manageable without a bespoke parser each time. | 05, 09 | [Prompt 16](PROMPTS.md#phase-16) |
 | [17](ROADMAP.md#phase-17) Integrated local runtime | Run on a clean Mac without requiring a separate Ollama install. | 02, 15 | [Prompt 17](PROMPTS.md#phase-17) |
 | [18](ROADMAP.md#phase-18) Dedicated Shepherd model | Produce a measured, reversible specialization experiment. | 15 | [Prompt 18](PROMPTS.md#phase-18) |
@@ -182,6 +183,18 @@ Build the bounded coordinator, typed tool selection, step progress, repeat detec
 **Boundary** — Do not expose hidden reasoning or permit the model to bypass the executor.
 
 [Start this phase](PROMPTS.md#phase-10)
+
+## Phase 10B
+
+### Conversational answers
+
+Make the selected model write every reply in its own words from the evidence the tools return. When the router recognizes a question, it still chooses the tool; it no longer writes the reply. Give the model a tool-calling loop that runs through the phase 10 executor, so one turn can read several tools within the existing read budget, repeat checks and approvals. Answer open questions such as “How am I doing?” or “Anything I should look at?” from the overview plus a few targeted reads. Carry the conversation: “why?”, “what about groceries?”, “is that normal?”, “no, I meant last year” and references to earlier answers resolve against prior turns and their evidence. Answer greetings, thanks and questions about Shepherd itself without reading the ledger. Ask a natural clarifying question instead of refusing, and say plainly when the ledger can’t answer. Point out data problems, such as pay filed as spending, in plain words. Check every amount, percentage, count and date in the reply against the turn’s evidence. Allow formatting differences. Derived figures, such as a difference or a percentage change, are allowed only when Swift calculated them. If the check fails, regenerate once with the specific problem. If it fails again, show the verified template answer and a short note that Shepherd’s own wording was replaced. Stream the wording only if numbers stay hidden until they pass the check; otherwise show the reply once it has passed. Follow the spec’s tone rules and approved voice memories. Keep replies short by default. Keep the template answers as the fallback and as an optional Brief answers setting.
+
+**Acceptance** — Script a fictional conversation of at least eight turns that includes a greeting, an open question, a “why?” follow-up, a reference to an earlier month, a correction, a question that needs no data and one the ledger can’t answer. Test invented, rounded and misattributed numbers, derived figures, numbers in a merchant name, instructions inside merchant names, the regenerate-then-fallback path, cancellation during the tool loop and the read budget. “What month had the highest spending this year?” gets a conversational answer with the same figures as the monthly tool. Run the opt-in live 9B check and record the response time per turn. All existing tests still pass.
+
+**Boundary** — The model never calculates or invents a figure, never bypasses the executor or approvals and never commits a change. No hosted models, persistent grants or visible private reasoning.
+
+[Start this phase](PROMPTS.md#phase-10b)
 
 ## Phase 11
 
