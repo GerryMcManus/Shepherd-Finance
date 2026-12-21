@@ -89,7 +89,7 @@ final class VerifiedToolsPhase08Tests: XCTestCase {
             toolbox: FinancialToolbox(load: { LedgerSnapshotRead(snapshot: snapshot.value, revision: 1) }, policy: Fixture.policy, clock: { clock.value }),
             executeReview: { reviewQueries.value.append($0); return [["total": "10"]] }
         )
-        await session.refreshModels()
+        await session.refreshModels(); session.briefAnswers = true
         session.selectModel("fake:9b")
         return session
     }
@@ -224,7 +224,7 @@ final class VerifiedToolsPhase08Tests: XCTestCase {
         let snapshot = Fixture().snapshot
         let session = AnalystSession(provider: ToolModel(), defaults: UserDefaults(suiteName: UUID().uuidString)!, execute: { _ in [] }, store: nil,
                                      clock: { evening }, toolbox: FinancialToolbox(load: { LedgerSnapshotRead(snapshot: snapshot, revision: 1) }, policy: policy, clock: { evening }))
-        await session.refreshModels(); session.selectModel("fake:9b")
+        await session.refreshModels(); session.briefAnswers = true; session.selectModel("fake:9b")
         let turn = await ask(session, "How much did I spend this month?")
         let report = DashboardReport.build(snapshot: snapshot, asOf: evening, policy: policy)
         XCTAssertEqual(figure(turn, "Spending, net of refunds"), report.overview.cashFlow.singleCurrencyResult?.netExpenses)
@@ -445,7 +445,7 @@ final class VerifiedToolsPhase08Tests: XCTestCase {
             let session = AnalystSession(provider: ToolModel(), defaults: UserDefaults(suiteName: UUID().uuidString)!,
                                          execute: { try await database.executeReadOnly(sql: $0) }, store: database, clock: { Fixture.today },
                                          toolbox: FinancialToolbox(load: { try await database.readLedgerSnapshot() }, policy: Fixture.policy, clock: { Fixture.today }))
-            await session.loadConversations(); await session.refreshModels(); session.selectModel("fake:9b")
+            await session.loadConversations(); await session.refreshModels(); session.briefAnswers = true; session.selectModel("fake:9b")
             return session
         }
         let first = await session(database)

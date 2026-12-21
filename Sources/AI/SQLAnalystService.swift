@@ -26,6 +26,7 @@ struct AnalystTurnOutput: Sendable {
     var memory: ApprovedMemory?
     var usedMemory = false
     var investigation: Investigation?
+    var wording: ReplyWording?
 }
 
 /// What the user allowed for this one answer.
@@ -52,25 +53,27 @@ actor SQLAnalystService {
         try await DatabaseManager.shared.executeReadOnly(sql: sql, access: .investigation(window))
     }
 
-    private let generate: Generate
-    private let execute: Execute
-    private let executeReview: Execute
-    private let executeInvestigation: InvestigationCoordinator.Query
+    let generate: Generate
+    let execute: Execute
+    let executeReview: Execute
+    let executeInvestigation: InvestigationCoordinator.Query
     /// Covers a whole investigation, not each request.
-    private let timeLimit: TimeInterval
-    private let promptBytes: Int
-    private let toolbox: FinancialToolbox?
-    private let toolBudget: Int
+    let timeLimit: TimeInterval
+    let promptBytes: Int
+    let toolbox: FinancialToolbox?
+    let toolBudget: Int
     /// Fast mode shows the calculated result without waiting for a comment from the model.
-    private let addsObservation: Bool
-    private let voicePreference: String
-    private let memoryBlock: String
+    let addsObservation: Bool
+    let voicePreference: String
+    let memoryBlock: String
     /// Without somewhere to record a decision, requests for changes are treated as ordinary questions.
-    private let offersChanges: Bool
+    let offersChanges: Bool
+    /// The model words every reply from what the app read. Off when the user chooses Brief answers.
+    let conversational: Bool
 
     init(provider: any LocalModelProvider = QwenClient(), model: String = QwenClient.defaultModel,
          settings: ModelRuntimeSettings = .standard, mode: AnalystMode = .balanced, toolbox: FinancialToolbox? = nil,
-         memory: MemoryContext = MemoryContext(), offersChanges: Bool = false,
+         memory: MemoryContext = MemoryContext(), offersChanges: Bool = false, briefAnswers: Bool = false,
          execute: @escaping Execute = SQLAnalystService.readLedger,
          executeReview: @escaping Execute = SQLAnalystService.readLedgerForReview,
          executeInvestigation: @escaping InvestigationCoordinator.Query = SQLAnalystService.readLedgerForInvestigation) {
@@ -79,7 +82,8 @@ actor SQLAnalystService {
                   toolBudget: settings.readLimit ?? mode.defaultToolBudget, timeLimit: settings.timeoutSeconds,
                   promptBytes: min(8_000, max(1_000, settings.contextTokens * 3 / 2)),
                   addsObservation: mode != .fast, voicePreference: settings.voicePreference,
-                  memoryBlock: memory.promptBlock(limit: min(1_200, settings.contextTokens / 3)), offersChanges: offersChanges)
+                  memoryBlock: memory.promptBlock(limit: min(1_200, settings.contextTokens / 3)), offersChanges: offersChanges,
+                  conversational: !briefAnswers && toolbox != nil)
     }
 
     init(generate: @escaping Generate, execute: @escaping Execute = SQLAnalystService.readLedger,
@@ -87,12 +91,13 @@ actor SQLAnalystService {
          executeInvestigation: @escaping InvestigationCoordinator.Query = SQLAnalystService.readLedgerForInvestigation, toolbox: FinancialToolbox? = nil,
          toolBudget: Int = AnalystMode.balanced.defaultToolBudget, timeLimit: TimeInterval = ModelRuntimeSettings.standard.timeoutSeconds,
          promptBytes: Int = 8_000, addsObservation: Bool = true, voicePreference: String = "",
-         memoryBlock: String = "", offersChanges: Bool = false) {
+         memoryBlock: String = "", offersChanges: Bool = false, conversational: Bool = false) {
         self.generate = generate; self.execute = execute; self.executeReview = executeReview
         self.executeInvestigation = executeInvestigation; self.timeLimit = timeLimit; self.promptBytes = promptBytes
         self.toolbox = toolbox; self.toolBudget = toolBudget
         self.addsObservation = addsObservation; self.voicePreference = voicePreference
         self.memoryBlock = memoryBlock; self.offersChanges = offersChanges
+        self.conversational = conversational
     }
 
     func answer(question: String, progress: Progress? = nil) async throws -> (sql: String, rows: [[String: String]], answer: String) {
@@ -111,9 +116,13 @@ actor SQLAnalystService {
         if case .ordinary = access, resuming == nil, offersChanges, let intent = ChangeIntent.parse(question),
            let output = try await prepare(intent, question: question, scope: context?.priorScope ?? ConversationScope(), toolbox: toolbox, progress: progress) { return output }
 
+        if conversational, case .ordinary = access, resuming == nil, let talk = ConversationCue.smallTalk(question) {
+            return try await smallTalk(talk, question: question, context: context, progress: progress)
+        }
+
         let reason = ReviewPolicy.reason(for: question, after: context?.earlierQuestions ?? [])
         if case .ordinary = access, resuming == nil, reason == nil, let clarification = context?.clarificationPrompt {
-            return clarify(clarification, scope: context?.scope)
+            return try await askBack(clarification, question: question, context: context, progress: progress)
         }
         await progress?(.calculating)
         let read = try await toolbox.load()
@@ -125,13 +134,22 @@ actor SQLAnalystService {
         if let resuming {
             var authorization: ReviewAuthorization?
             if case .review(let granted) = access { authorization = granted }
+            if resuming.record.isConversation {
+                return try await converse(ConversationAsk(question: question, context: context, scope: resuming.scope, plan: resuming.record.planned ?? [],
+                                                          resuming: resuming, authorization: authorization),
+                                          router: router, runner: runner, toolbox: toolbox, progress: progress)
+            }
             return try await investigate(resuming.record.base, expected: resuming.record.expected, question: question, resuming: resuming,
-                                         authorization: authorization, router: router, runner: runner, toolbox: toolbox, scope: scope, progress: progress)
+                                         authorization: authorization, context: context, router: router, runner: runner, toolbox: toolbox, scope: scope, progress: progress)
         }
 
         switch access {
         case .overviewOnly:
-            var output = await compose(question: question, request: FinancialToolRequest(tool: .overview), runner: runner, scope: scope, progress: progress)
+            let request = FinancialToolRequest(tool: .overview)
+            var output = conversational
+                ? try await converse(ConversationAsk(question: question, context: context, scope: scope, plan: [request], allowsReads: false),
+                                     router: router, runner: runner, toolbox: toolbox, progress: progress)
+                : await compose(question: question, request: request, runner: runner, scope: scope, progress: progress)
             output.answer += "\n\nThis uses the short overview only. It can’t settle a question that needs a full review."
             return output
         case .review(let authorization):
@@ -144,20 +162,37 @@ actor SQLAnalystService {
             if authorization.request.trigger == .query {
                 return try await plan(question: question, context: context, router: router, runner: runner, authorization: authorization, progress: progress)
             }
-            return try await review(question: question, authorization: authorization, reviewScope: current, runner: runner, scope: scope, progress: progress)
+            return try await review(question: question, authorization: authorization, reviewScope: current, context: context, router: router, runner: runner, scope: scope, progress: progress)
         case .ordinary:
             if let reason { return askForReview(question, reason: reason, trigger: .question, runner: runner, scope: scope) }
-            switch InvestigationIntent.parse(question, scope: scope, router: router) {
+            // “No, I meant last year” is the same request with a different period or name.
+            let correction = ConversationCue.corrected(question)
+            let stated = correction ?? question
+            if conversational, let ask = conversationPlan(stated, question: question, context: context, scope: scope, router: router) {
+                return try await converse(ask, router: router, runner: runner, toolbox: toolbox, progress: progress)
+            }
+            switch InvestigationIntent.parse(stated, scope: scope, router: router) {
             case .investigate(let base, let expected)?:
-                return try await investigate(base, expected: expected, question: question, router: router, runner: runner, toolbox: toolbox, scope: scope, progress: progress)
-            case .unclear(let text)?: return clarify(text, scope: context?.scope)
+                return try await investigate(base, expected: expected, question: question, context: context, router: router, runner: runner, toolbox: toolbox, scope: scope, progress: progress)
+            case .unclear(let text)?: return try await askBack(text, question: question, context: context, progress: progress)
             case nil: break
             }
-            if let request = router.route(question, scope: scope) {
+            if let request = router.route(stated, scope: scope) {
                 if let reason = ReviewPolicy.reason(for: request, scope: runner.resolve(request.period ?? .trailing30Days)) {
                     return askForReview(question, reason: reason, trigger: .question, runner: runner, scope: scope)
                 }
+                if conversational {
+                    if correction != nil, context?.priorScope.lastTool?.tool == .compareSpending, !scope.isComparison, let base = InvestigationIntent.comparison(from: request) {
+                        return try await investigate(base, expected: nil, question: question, context: context, router: router, runner: runner, toolbox: toolbox, scope: scope, progress: progress)
+                    }
+                    return try await converse(ConversationAsk(question: question, context: context, scope: scope, plan: [request]),
+                                              router: router, runner: runner, toolbox: toolbox, progress: progress)
+                }
                 return await compose(question: question, request: request, runner: runner, scope: scope, progress: progress)
+            }
+            if conversational {
+                return try await converse(ConversationAsk(question: question, context: context, scope: scope),
+                                          router: router, runner: runner, toolbox: toolbox, progress: progress)
             }
             return try await plan(question: question, context: context, router: router, runner: runner, authorization: nil, progress: progress)
         }
@@ -165,16 +200,17 @@ actor SQLAnalystService {
 
     // MARK: Investigations
 
-    private func investigate(_ base: FinancialToolRequest, expected: Investigation.Direction?, question: String, resuming: InvestigationDraft? = nil,
-                             authorization: ReviewAuthorization? = nil, router: QuestionRouter, runner: FinancialToolRunner, toolbox: FinancialToolbox,
+    func investigate(_ base: FinancialToolRequest, expected: Investigation.Direction?, question: String, resuming: InvestigationDraft? = nil,
+                             authorization: ReviewAuthorization? = nil, context: ConversationPromptContext? = nil, router: QuestionRouter, runner: FinancialToolRunner, toolbox: FinancialToolbox,
                              scope: ConversationScope, progress: Progress?) async throws -> AnalystTurnOutput {
         defer { authorization?.end() }
+        let scope = Self.settling(scope, on: base, router: router)
         var draft = InvestigationCoordinator.start(base, expected: expected, scope: scope, runner: runner, budget: toolBudget)
         if let resuming {
             // Figures from two versions of the ledger, or two different days, can't share one answer.
             if resuming.revision == draft.revision, resuming.record.asOf == draft.record.asOf {
                 draft = resuming
-                if let first = draft.evidence.first { await progress?(.calculated(first.headline)) }
+                if let first = draft.evidence.first, !conversational { await progress?(.calculated(first.headline)) }
             } else {
                 draft.scope = resuming.scope
                 draft.record.assumptions.append("Your ledger or the date changed since the first attempt, so every step was run again.")
@@ -184,15 +220,29 @@ actor SQLAnalystService {
         let coordinator = InvestigationCoordinator(
             question: question, base: base, runner: runner, router: router, budget: toolBudget, deadline: deadline,
             choose: addsObservation ? generate : nil, query: executeInvestigation, currentRevision: { try await toolbox.currentRevision() },
-            authorization: authorization, promptBytes: promptBytes, progress: progress)
+            authorization: authorization, promptBytes: promptBytes, progress: quiet(progress))
         let outcome = try await coordinator.run(draft)
         try Task.checkCancellation()
         var output = outcome.draft.output
         if let blocked = outcome.blocked {
-            let area = LedgerArea(blocked.tool)
-            output.reviewRequest = ReviewRequest(
-                question: question, reason: "To check further, Shepherd would also read your \(area.label). This question only covers spending so far.", trigger: .step,
-                scope: ReviewScope(snapshot: runner.read.snapshot, now: runner.now, policy: runner.policy, area: area), step: blocked, createdAt: runner.now)
+            output.reviewRequest = stepRequest(blocked, question: question, covered: "spending", runner: runner)
+        }
+        if conversational {
+            // The findings are the same either way. Only the wording comes from the model.
+            guard ![.ledgerChanged, .timedOut, .modelUnavailable].contains(outcome.draft.record.stop), !outcome.draft.evidence.isEmpty else {
+                output.wording = outcome.draft.record.stop == .ledgerChanged ? nil : .unavailable
+                return output
+            }
+            let requests = outcome.draft.record.steps.filter { $0.evidenceIndex != nil }.map(\.request)
+            output.evidence = DerivedFigures.add(to: output.evidence, requests: requests)
+            let steps = outcome.draft.record.steps
+            let check = replyCheck(question: question, evidence: output.evidence, steps: steps, router: router,
+                                   main: ReplyCheck.mainFigures(output.evidence[0], onlyFirst: false))
+            let worded = try await word(ReplyPrompt(question: question, tone: .analysis, evidence: output.evidence, steps: steps,
+                                                    history: context?.historyBlock ?? "", expected: outcome.draft.record.expected), check: check, deadline: deadline, progress: progress)
+            apply(worded, to: &output)
+            if worded.text != nil, let further = outcome.draft.record.question { output.answer += "\n\nTo go further, tell me: \(further)" }
+            return output
         }
         if [.finished, .budget].contains(outcome.draft.record.stop), outcome.draft.evidence.count > 1,
            let comment = try? await InvestigationCoordinator.within(deadline, { await self.observation(question: question, evidence: outcome.draft.evidence, progress: progress) }),
@@ -204,7 +254,14 @@ actor SQLAnalystService {
         return output
     }
 
-    private func clarify(_ text: String, scope: ConversationScope?) -> AnalystTurnOutput {
+    func stepRequest(_ blocked: FinancialToolRequest, question: String, covered: String, runner: FinancialToolRunner) -> ReviewRequest {
+        let area = LedgerArea(blocked.tool)
+        return ReviewRequest(
+            question: question, reason: "To check further, Shepherd would also read your \(area.label). This question only covers \(covered) so far.", trigger: .step,
+            scope: ReviewScope(snapshot: runner.read.snapshot, now: runner.now, policy: runner.policy, area: area), step: blocked, createdAt: runner.now)
+    }
+
+    func clarify(_ text: String, scope: ConversationScope?) -> AnalystTurnOutput {
         AnalystTurnOutput(answer: text, status: .clarification, resolvedScope: scope)
     }
 
@@ -258,7 +315,7 @@ actor SQLAnalystService {
         }
     }
 
-    private func preview(_ plan: ChangePlanner.Plan, scope: ConversationScope?) -> AnalystTurnOutput {
+    func preview(_ plan: ChangePlanner.Plan, scope: ConversationScope?) -> AnalystTurnOutput {
         switch plan {
         case .proposal(let proposal):
             AnalystTurnOutput(answer: "\(proposal.title). Nothing changes until you choose Apply.", status: .proposal, resolvedScope: scope,
@@ -277,6 +334,7 @@ actor SQLAnalystService {
         scope.lastTool = request
         if request.category != nil { scope.category = request.category }
         if request.merchant != nil { scope.merchant = request.merchant }
+        scope.focus = Self.focus(request, result.evidence)
         await progress?(.calculated(result.evidence.headline))
         let comment = result.evidence.figures.count > 1
             ? await observation(question: question, evidence: [result.evidence], progress: progress) : nil
@@ -324,7 +382,7 @@ actor SQLAnalystService {
 
     // MARK: Full review
 
-    private func askForReview(_ question: String, reason: String, trigger: ReviewRequest.Trigger,
+    func askForReview(_ question: String, reason: String, trigger: ReviewRequest.Trigger,
                               runner: FinancialToolRunner, scope: ConversationScope) -> AnalystTurnOutput {
         let request = ReviewRequest(question: question, reason: reason, trigger: trigger,
                                     scope: ReviewScope(snapshot: runner.read.snapshot, now: runner.now, policy: runner.policy),
@@ -333,7 +391,7 @@ actor SQLAnalystService {
                                  reviewRequest: request, ledgerRevision: runner.read.revision)
     }
 
-    private func review(question: String, authorization: ReviewAuthorization, reviewScope: ReviewScope, runner: FinancialToolRunner,
+    private func review(question: String, authorization: ReviewAuthorization, reviewScope: ReviewScope, context: ConversationPromptContext?, router: QuestionRouter, runner: FinancialToolRunner,
                         scope: ConversationScope, progress: Progress?) async throws -> AnalystTurnOutput {
         defer { authorization.end() }
         let requests = reviewScope.requests
@@ -354,10 +412,24 @@ actor SQLAnalystService {
             evidence.append(runner.run(request).evidence)
         }
         authorization.end()
-        let comment = await observation(question: question, evidence: evidence, progress: progress)
+        var parts: [String]
+        var wording: ReplyWording?
+        var usedMemory = false
+        if conversational {
+            evidence = DerivedFigures.add(to: evidence, requests: requests)
+            let worded = try await word(ReplyPrompt(question: question, tone: .open, evidence: evidence, history: context?.historyBlock ?? ""),
+                                        check: replyCheck(question: question, evidence: evidence, steps: [], router: router, main: evidence.flatMap(\.figures).filter { !$0.isDetail }),
+                                        deadline: .now + .seconds(timeLimit), progress: progress)
+            parts = worded.text.map { [$0] } ?? evidence.map { "\($0.tool.title): \($0.headline)" }
+            wording = worded.wording
+            usedMemory = worded.text != nil && !memoryBlock.isEmpty
+        } else {
+            let comment = await observation(question: question, evidence: evidence, progress: progress)
+            parts = [comment].compactMap { $0 }
+            parts += evidence.map { "\($0.tool.title): \($0.headline)" }
+            usedMemory = comment != nil && !memoryBlock.isEmpty
+        }
         try Task.checkCancellation()
-        var parts = [comment].compactMap { $0 }
-        parts += evidence.map { "\($0.tool.title): \($0.headline)" }
         if let stopped {
             let missing = requests.dropFirst(evidence.count).map { $0.tool.title.lowercased() }
             parts.append("Partial review. \(stopped) Not covered: \(missing.formatted(.list(type: .and))).")
@@ -365,7 +437,7 @@ actor SQLAnalystService {
         parts.append("This covers only what is recorded in Shepherd. It doesn’t include prices, loan terms, taxes or plans you haven’t entered.")
         return AnalystTurnOutput(answer: parts.joined(separator: "\n\n"), status: .completed, truncated: stopped != nil,
                                  resolvedScope: scope, evidence: evidence, ledgerRevision: runner.read.revision,
-                                 usedMemory: comment != nil && !memoryBlock.isEmpty)
+                                 usedMemory: usedMemory, wording: wording)
     }
 
     // MARK: Model plans and custom reads

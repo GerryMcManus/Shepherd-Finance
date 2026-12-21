@@ -4,6 +4,7 @@ enum FinancialToolName: String, Codable, CaseIterable, Sendable {
     case overview, balances, transactions, spending, runway, portfolio
     case compareSpending = "compare_spending"
     case oneOffs = "one_offs"
+    case typical
 
     var title: String {
         switch self {
@@ -13,6 +14,7 @@ enum FinancialToolName: String, Codable, CaseIterable, Sendable {
         case .spending: "Income and spending"
         case .compareSpending: "Period comparison"
         case .oneOffs: "One-off purchases"
+        case .typical: "Typical month"
         case .runway: "Emergency runway"
         case .portfolio: "Portfolio"
         }
@@ -36,6 +38,18 @@ struct FinancialToolRequest: Codable, Equatable, Sendable {
     var order: Order = .recent
 }
 
+/// The days a figure covers, so a number can't be quoted for another month.
+struct LedgerDaySpan: Codable, Equatable, Sendable {
+    var start: LedgerDay
+    var end: LedgerDay
+
+    init(_ start: LedgerDay, _ end: LedgerDay) { self.start = start; self.end = end }
+    init?(_ scope: LedgerDateScope) {
+        guard let start = scope.startDay, let end = scope.endDay else { return nil }
+        self.init(start, end)
+    }
+}
+
 struct ToolFigure: Codable, Equatable, Sendable {
     enum Unit: Codable, Equatable, Sendable {
         case money(String), percent, months, ratio
@@ -53,6 +67,13 @@ struct ToolFigure: Codable, Equatable, Sendable {
     /// A row in a breakdown, not one of the main results.
     var isDetail = false
     var isChange = false
+    var span: LedgerDaySpan?
+
+    func covering(_ span: LedgerDaySpan?) -> ToolFigure {
+        var copy = self
+        copy.span = span
+        return copy
+    }
 
     var display: String {
         switch unit {
@@ -84,6 +105,77 @@ struct ToolEvidence: Codable, Equatable, Sendable {
     var notes: [String] = []
     /// Set when one side of a comparison has nothing posted, so the change may only be a missing statement.
     var hasEmptyPeriod: Bool?
+    /// A problem in the records that distorts the result, such as pay filed as spending.
+    var dataProblem: String?
+    /// Shares and differences the app worked out for a reply. The model never calculates its own.
+    var derived: [ToolFigure]?
+
+    var allFigures: [ToolFigure] { figures + (derived ?? []) }
+}
+
+/// Calculations a person would expect in conversation, done here because the model may not do them.
+enum DerivedFigures {
+    static func add(to evidence: [ToolEvidence], requests: [FinancialToolRequest?]) -> [ToolEvidence] {
+        var output = evidence
+        for index in output.indices {
+            var found = output[index].tool == .spending ? shares(output[index]) : []
+            guard let request = requests.indices.contains(index) ? requests[index] : nil else {
+                output[index].derived = found.isEmpty ? nil : found
+                continue
+            }
+            for earlier in 0..<index where requests.indices.contains(earlier) && found.count < 9 {
+                guard let other = requests[earlier] else { continue }
+                found += difference(output[index], request, output[earlier], other) + between(output[index], request, output[earlier], other)
+            }
+            output[index].derived = found.isEmpty ? nil : found
+        }
+        return output
+    }
+
+    private static func total(_ evidence: ToolEvidence) -> ToolFigure? {
+        evidence.figures.first { $0.label == "Spending, net of refunds" }
+    }
+
+    private static func shares(_ evidence: ToolEvidence) -> [ToolFigure] {
+        guard let total = total(evidence), total.value > 0 else { return [] }
+        return evidence.figures.filter { $0.isDetail && $0.unit == total.unit && $0.value > 0 && $0.value <= total.value }
+            .sorted { $0.value > $1.value }.prefix(3).map {
+                ToolFigure(label: "\($0.label), share of spending", value: $0.value / total.value * 100, unit: .percent, basis: .calculated,
+                           subjects: $0.subjects, isDetail: true, span: total.span)
+            }
+    }
+
+    /// Two categories over the same dates: how far apart they are, and what they come to together.
+    private static func between(_ one: ToolEvidence, _ first: FinancialToolRequest, _ two: ToolEvidence, _ second: FinancialToolRequest) -> [ToolFigure] {
+        guard first.tool == .spending, second.tool == .spending, first.measure == .spending, second.measure == .spending,
+              first.grouping != .month, second.grouping != .month, first.merchant == nil, second.merchant == nil, first.accountIDs == second.accountIDs,
+              let left = first.category, let right = second.category, left != right,
+              let a = total(one), let b = total(two), a.unit == b.unit, let span = a.span, span == b.span else { return [] }
+        return [
+            ToolFigure(label: "\(left) compared with \(right)", value: a.value - b.value, unit: a.unit, basis: .calculated, subjects: [left], isChange: true, span: span),
+            ToolFigure(label: "\(right) compared with \(left)", value: b.value - a.value, unit: a.unit, basis: .calculated, subjects: [right], isChange: true, span: span),
+            ToolFigure(label: "\(right) and \(left) together", value: a.value + b.value, unit: a.unit, basis: .calculated,
+                       subjects: ["together", "combined", "altogether", "both", "total"], span: span)
+        ]
+    }
+
+    /// Only two totals of the same thing over separate dates have a meaningful gap.
+    private static func difference(_ one: ToolEvidence, _ first: FinancialToolRequest, _ two: ToolEvidence, _ second: FinancialToolRequest) -> [ToolFigure] {
+        guard first.tool == .spending, second.tool == .spending, first.measure == .spending, second.measure == .spending,
+              first.grouping != .month, second.grouping != .month,
+              first.category == second.category, first.merchant == second.merchant, first.accountIDs == second.accountIDs,
+              let a = total(one), let b = total(two), a.unit == b.unit, let left = a.span, let right = b.span,
+              left.end < right.start || right.end < left.start else { return [] }
+        let (later, earlier, laterName, earlierName) = left.start > right.start ? (a, b, one.period, two.period) : (b, a, two.period, one.period)
+        let delta = PeriodComparisonMetricDelta.between(current: later.value, baseline: earlier.value, metricName: "spending", baselineLabel: earlierName)
+        var figures = [ToolFigure(label: "Change from \(earlierName) to \(laterName)", value: delta.difference, unit: a.unit, basis: .calculated,
+                                  subjects: a.subjects, isChange: true)]
+        if let percent = delta.percentChange {
+            figures.append(ToolFigure(label: "Percent change from \(earlierName) to \(laterName)", value: percent, unit: .percent, basis: .calculated,
+                                      subjects: a.subjects, isChange: true))
+        }
+        return figures
+    }
 }
 
 struct ToolResult: Sendable {
@@ -143,6 +235,7 @@ struct FinancialToolRunner {
         case .spending: spending(request)
         case .compareSpending: comparison(request)
         case .oneOffs: oneOffs(request)
+        case .typical: typical(request)
         case .runway: runway(request)
         case .portfolio: portfolio(request)
         }
@@ -217,6 +310,7 @@ struct FinancialToolRunner {
         let owes = (row.accountKind == .creditCard || row.accountKind == .loan) && value < 0
         return ToolFigure(label: owes ? "\(row.accountName) (owed)" : row.accountName, value: owes ? -value : value,
                           unit: .money(code), basis: .recorded, subjects: [row.accountName], isDetail: true)
+            .covering(row.observationDate.map { LedgerDaySpan($0, $0) })
     }
 
     private func balances(_ request: FinancialToolRequest) -> ToolResult {
@@ -266,7 +360,7 @@ struct FinancialToolRunner {
             ToolFigure(label: "Net worth", value: net, unit: .money(code), basis: .recorded, subjects: ["net worth"]),
             ToolFigure(label: "Assets", value: assets, unit: .money(code), basis: .recorded, subjects: ["assets"]),
             ToolFigure(label: "Owed", value: owed, unit: .money(code), basis: .recorded, subjects: ["owe", "owed", "debt", "debts", "liabilities"])
-        ]
+        ].map { $0.covering(LedgerDaySpan(today, today)) }
     }
 
     // MARK: Overview
@@ -279,6 +373,7 @@ struct FinancialToolRunner {
         let runway = runwayResult(request)
         var parts: [String] = []
         var figures: [ToolFigure] = []
+        var dataProblem: String?
         if let code = worth.currencyResolution.singleKnownCode, let net = worth.combinedNetWorth {
             parts.append("Your recorded net worth is \(ToolFormat.money(net, code)).")
             figures += netWorthFigures(worth, code: code)
@@ -288,9 +383,9 @@ struct FinancialToolRunner {
         if let single = flow.singleCurrencyResult, flow.coverage.completeness != .missing {
             let code = single.currency.description
             parts.append("In \(scope.label) you had \(ToolFormat.money(single.income, code)) of income and spent \(ToolFormat.money(single.netExpenses, code)).")
-            figures += flowFigures(single)
+            figures += flowFigures(single, scope)
             if single.netExpenses < 0 { parts[parts.count - 1] = "In \(scope.label) you had \(ToolFormat.money(single.income, code)) of income, and refunds were \(ToolFormat.money(-single.netExpenses, code)) more than purchases." }
-            if let warning = flow.misfiledDeposits { parts.append(warning.message) }
+            if let warning = flow.misfiledDeposits { parts.append(warning.message); dataProblem = warning.message }
         } else {
             parts.append("Nothing is posted in \(scope.label).")
         }
@@ -307,6 +402,7 @@ struct FinancialToolRunner {
         output.notes = balanceNotes(worth) + flowNotes(flow)
             + (runway.unavailableReason.map { [$0.explanation] } ?? [])
         output.hasStaleInputs = stale(worth)
+        output.dataProblem = dataProblem
         return ToolResult(evidence: output)
     }
 
@@ -320,7 +416,7 @@ struct FinancialToolRunner {
 
     // MARK: Income and spending
 
-    private func flowFigures(_ result: CashFlowCurrencyResult) -> [ToolFigure] {
+    private func flowFigures(_ result: CashFlowCurrencyResult, _ scope: LedgerDateScope) -> [ToolFigure] {
         let unit = ToolFigure.Unit.money(result.currency.description)
         var figures = [
             ToolFigure(label: "Income", value: result.income, unit: unit, basis: .posted, subjects: ["income", "earned", "earnings"]),
@@ -341,7 +437,7 @@ struct FinancialToolRunner {
         if result.unclassified.outflows != 0 {
             figures.append(ToolFigure(label: "Uncategorized money out", value: result.unclassified.outflows, unit: unit, basis: .posted, subjects: ["uncategorized"]))
         }
-        return figures
+        return figures.map { $0.covering(LedgerDaySpan(scope)) }
     }
 
     private func flowNotes(_ flow: CashFlowResult) -> [String] {
@@ -391,6 +487,7 @@ struct FinancialToolRunner {
         var headline: String
         var notes = flowNotes(breakdown.flow)
         var completeness = breakdown.flow.coverage.completeness
+        var dataProblem: String?
 
         if narrowed != nil || request.grouping == .merchant {
             let name = narrowed ?? "purchases"
@@ -420,7 +517,7 @@ struct FinancialToolRunner {
                 notes.removeAll { $0.hasPrefix("Not counted because") }
             }
         } else {
-            figures = flowFigures(flow)
+            figures = flowFigures(flow, scope)
             if breakdown.flow.coverage.completeness == .missing {
                 headline = "Nothing is posted in \(scope.label)."
                 figures = []
@@ -450,6 +547,7 @@ struct FinancialToolRunner {
                 // Pay filed as spending distorts every one of these measures, so say so in the answer itself.
                 if let warning = breakdown.flow.misfiledDeposits {
                     headline += " " + warning.message
+                    dataProblem = warning.message
                     if completeness == .complete { completeness = .partial }
                 }
                 figures += flow.categoryTotals.prefix(12).map {
@@ -458,14 +556,18 @@ struct FinancialToolRunner {
             }
         }
         var output = evidence(request, headline: headline, period: scope.label, completeness: completeness, calculation: calculation)
-        output.figures = figures
+        output.figures = figures.map { $0.covering(LedgerDaySpan(scope)) }
         output.notes = notes
+        output.dataProblem = dataProblem
         let support = narrowed == nil && request.measure == .income
             ? TransactionClassifier.classified(snapshot: snapshot, scope: scope, filter: flowFilter(request), policy: policy)
                 .filter { $0.flowKind == .income && $0.transaction.amount >= 0 }
             : breakdown.rows
         return ToolResult(evidence: output, rows: rows(support), totalRows: support.count)
     }
+
+    static let highest = ["highest", "most", "biggest", "largest", "priciest", "costliest", "peak", "top"]
+    static let lowest = ["lowest", "least", "smallest", "cheapest"]
 
     /// Each calendar month in the period, so “which month cost the most?” is answered, not the period's total.
     private func monthly(_ request: FinancialToolRequest) -> ToolResult {
@@ -478,7 +580,7 @@ struct FinancialToolRunner {
         }
         guard let start = scope.startDay, let end = scope.endDay, start <= end else { return result("There are no months in this period.", .missing) }
 
-        var months: [(label: String, breakdown: SpendingBreakdown, partial: Bool)] = []
+        var months: [(label: String, breakdown: SpendingBreakdown, partial: Bool, span: LedgerDaySpan)] = []
         var month = start.yearMonth
         while month <= end.yearMonth, months.count < 36 {
             let first = max(month.firstDay, start), last = min(month.lastDay, end)
@@ -486,7 +588,7 @@ struct FinancialToolRunner {
             let piece = partial ? resolve(.custom(start: first, end: last)) : resolve(.month(year: month.year, month: month.month))
             let breakdown = SpendingAnalysis.breakdown(snapshot: snapshot, scope: piece, asOf: now, filter: flowFilter(request),
                                                        category: request.category, merchant: request.merchant, policy: policy)
-            months.append((month.label() + (partial ? " (part)" : ""), breakdown, partial))
+            months.append((month.label() + (partial ? " (part)" : ""), breakdown, partial, LedgerDaySpan(first, last)))
             month = month.addingMonths(1)
         }
         // Months with nothing posted may just be missing statements, so they aren't ranked.
@@ -506,9 +608,11 @@ struct FinancialToolRunner {
         }
         var completeness = posted.count < months.count ? CoverageCompleteness.partial : .complete
         var notes: [String] = []
+        var dataProblem: String?
         // Pay filed as spending makes a month look cheaper than it was, so the ranking can't be trusted.
         if !income, let misfiled = posted.first(where: { $0.breakdown.flow.misfiledDeposits != nil }), let warning = misfiled.breakdown.flow.misfiledDeposits {
-            headline += " This ranking may be wrong. In \(misfiled.label), \(warning.message)"
+            dataProblem = "This ranking may be wrong. In \(misfiled.label), \(warning.message)"
+            headline += " " + dataProblem!
             completeness = .partial
         }
         let empty = months.filter { $0.breakdown.flow.coverage.completeness == .missing }.map(\.label)
@@ -521,13 +625,14 @@ struct FinancialToolRunner {
         let unit = ToolFigure.Unit.money(code)
         let subjects = [request.category, request.merchant].compactMap { $0 } + (income ? ["income", "earned"] : ["spending", "spent", "spend"])
         output.evidence.figures = [
-            ToolFigure(label: "Highest month, \(top.label)", value: amount(top.breakdown), unit: unit, basis: .posted, subjects: subjects + ["highest", "most"]),
-            ToolFigure(label: "Lowest month, \(bottom.label)", value: amount(bottom.breakdown), unit: unit, basis: .posted, subjects: ["lowest", "least"])
+            ToolFigure(label: "Highest month, \(top.label)", value: amount(top.breakdown), unit: unit, basis: .posted, subjects: subjects + Self.highest, span: top.span),
+            ToolFigure(label: "Lowest month, \(bottom.label)", value: amount(bottom.breakdown), unit: unit, basis: .posted, subjects: Self.lowest, span: bottom.span)
         ] + posted.map {
             ToolFigure(label: $0.label, value: amount($0.breakdown), unit: unit, basis: .posted,
-                       subjects: [$0.label, String($0.label.prefix(3))], isDetail: true)
+                       subjects: [$0.label, String($0.label.prefix(3))] + subjects, isDetail: true, span: $0.span)
         }
         output.evidence.notes = notes
+        output.evidence.dataProblem = dataProblem
         let support = income ? [] : top.breakdown.rows
         output.rows = rows(support)
         output.totalRows = support.count
@@ -617,17 +722,19 @@ struct FinancialToolRunner {
         if delta.difference == 0 { headline += "the same amount." }
         else { headline += "\(delta.difference > 0 ? "up" : "down") \(ToolFormat.money(abs(delta.difference), code))\(percent(delta))." }
         if emptyPeriods.count == 2 { headline = "Nothing is posted in either period." }
+        var problems: [String] = []
         if subject(request) == nil {
             for (item, scope) in [(current, scopes.current), (baseline, scopes.baseline)] {
-                if let warning = item.flow.misfiledDeposits { headline += " In \(scope.label), \(warning.message)" }
+                if let warning = item.flow.misfiledDeposits { problems.append("In \(scope.label), \(warning.message)") }
             }
         }
+        headline = ([headline] + problems).joined(separator: " ")
 
         let subjects = [request.category, request.merchant].compactMap { $0 }
             + (measuresIncome ? ["income", "earned"] : ["spending", "spent", "spend"])
         var figures = [
-            ToolFigure(label: scopes.current.label, value: delta.current, unit: unit, basis: .posted, subjects: subjects),
-            ToolFigure(label: scopes.baseline.label, value: delta.baseline, unit: unit, basis: .posted, subjects: subjects),
+            ToolFigure(label: scopes.current.label, value: delta.current, unit: unit, basis: .posted, subjects: subjects, span: LedgerDaySpan(scopes.current)),
+            ToolFigure(label: scopes.baseline.label, value: delta.baseline, unit: unit, basis: .posted, subjects: subjects, span: LedgerDaySpan(scopes.baseline)),
             ToolFigure(label: "Change", value: delta.difference, unit: unit, basis: .calculated, subjects: subjects, isChange: true)
         ]
         if let change = delta.percentChange {
@@ -635,11 +742,11 @@ struct FinancialToolRunner {
         }
         if !measuresIncome {
             for change in changes(current, baseline, byMerchant: subject(request) != nil).prefix(6) {
-                for (label, value, isChange) in [("\(change.name), later", change.current, false),
-                                                 ("\(change.name), earlier", change.baseline, false),
-                                                 ("\(change.name), change", change.current - change.baseline, true)] {
+                for (label, value, isChange, span) in [("\(change.name), later", change.current, false, LedgerDaySpan(scopes.current)),
+                                                       ("\(change.name), earlier", change.baseline, false, LedgerDaySpan(scopes.baseline)),
+                                                       ("\(change.name), change", change.current - change.baseline, true, nil)] {
                     figures.append(ToolFigure(label: label, value: value, unit: unit, basis: isChange ? .calculated : .posted,
-                                              subjects: [change.name], isDetail: true, isChange: isChange))
+                                              subjects: [change.name], isDetail: true, isChange: isChange, span: span))
                 }
             }
         }
@@ -651,6 +758,7 @@ struct FinancialToolRunner {
         )
         output.figures = emptyPeriods.count == 2 ? [] : figures
         output.hasEmptyPeriod = !emptyPeriods.isEmpty
+        output.dataProblem = problems.isEmpty ? nil : problems.joined(separator: " ")
         output.notes = flowNotes(current.flow)
         if delta.percentChange == nil, delta.difference != 0 {
             output.notes.append("There is no percentage because the earlier amount is zero.")
@@ -678,6 +786,76 @@ struct FinancialToolRunner {
             let first = abs($0.current - $0.baseline), second = abs($1.current - $1.baseline)
             return first == second ? $0.name < $1.name : first > second
         }
+    }
+
+    // MARK: Typical month
+
+    /// Answers “is that normal?” by setting one month against the average of the months before it.
+    private func typical(_ request: FinancialToolRequest) -> ToolResult {
+        let scope = resolve(request.period ?? .currentMonthToDate)
+        guard let start = scope.startDay, let end = scope.endDay, start.day == 1, start.yearMonth == end.yearMonth else {
+            // Only a calendar month has a typical amount. For anything longer, show its months instead.
+            var ranked = request
+            ranked.tool = .spending; ranked.grouping = .month; ranked.measure = .spending
+            return monthly(ranked)
+        }
+        let isWhole = end == start.yearMonth.lastDay
+        let calculation = "Posted purchases less refunds, set against the average of up to six earlier months\(isWhole ? "" : " over the same days"). Months with nothing posted are left out."
+        func breakdown(_ scope: LedgerDateScope) -> SpendingBreakdown {
+            SpendingAnalysis.breakdown(snapshot: snapshot, scope: scope, asOf: now, filter: flowFilter(request),
+                                       category: request.category, merchant: request.merchant, policy: policy)
+        }
+        func result(_ headline: String, _ completeness: CoverageCompleteness) -> ToolResult {
+            ToolResult(evidence: evidence(request, headline: headline, period: scope.label, completeness: completeness, calculation: calculation))
+        }
+        let current = breakdown(scope)
+        let earlier = (1...6).reversed().map { offset -> (label: String, span: LedgerDaySpan, breakdown: SpendingBreakdown) in
+            let month = start.yearMonth.addingMonths(-offset)
+            let last = isWhole ? month.lastDay : LedgerDay(year: month.year, month: month.month, day: min(end.day, month.dayCount))!
+            return (month.label(), LedgerDaySpan(month.firstDay, last), breakdown(resolve(.custom(start: month.firstDay, end: last))))
+        }.filter { $0.breakdown.flow.coverage.completeness != .missing }
+
+        let all = earlier.map(\.breakdown) + [current]
+        guard current.flow.coverage.completeness != .missing else { return result("Nothing is posted in \(scope.label).", .missing) }
+        let codes = Set(all.compactMap { $0.currency?.description })
+        guard codes.count == 1, let code = codes.first, all.allSatisfy({ $0.flow.singleCurrencyResult != nil }) else {
+            return result("These months use different currencies, so there is no typical amount.", .mixedCurrencies)
+        }
+        let unit = ToolFigure.Unit.money(code)
+        let name = subject(request).map { " on \($0)" } ?? ""
+        let spent = "You spent \(ToolFormat.money(current.net, code))\(name) in \(scope.label)."
+        let subjects = [request.category, request.merchant].compactMap { $0 } + ["spending", "spent", "spend"]
+        let usual = ["average", "averaged", "usual", "usually", "typical", "typically", "normal", "normally"]
+        var output = result(spent + " There aren’t enough earlier months to say what is normal.", .partial)
+        output.evidence.figures = [ToolFigure(label: scope.label, value: current.net, unit: unit, basis: .posted, subjects: subjects, span: LedgerDaySpan(scope))]
+        output.evidence.notes = flowNotes(current.flow)
+        output.rows = rows(current.rows)
+        output.totalRows = current.rows.count
+        guard earlier.count >= 2 else { return output }
+
+        let average = FinancialRounding.round(earlier.reduce(Decimal.zero) { $0 + $1.breakdown.net } / Decimal(earlier.count), scale: 2, mode: .bankers)
+        let delta = PeriodComparisonMetricDelta.between(current: current.net, baseline: average, metricName: "spending", baselineLabel: "the average")
+        let count = ToolFormat.count(Decimal(earlier.count), "month")
+        var headline = spent + " The \(count) before averaged \(ToolFormat.money(average, code))\(isWhole ? "" : " over the same days"), so this is "
+        headline += delta.difference == 0 ? "the same as usual."
+            : "\(ToolFormat.money(abs(delta.difference), code))\(percent(delta)) \(delta.difference > 0 ? "more" : "less") than usual."
+        if subject(request) == nil, let warning = all.lazy.compactMap(\.flow.misfiledDeposits).first {
+            output.evidence.dataProblem = "This comparison may be wrong. " + warning.message
+            headline += " " + output.evidence.dataProblem!
+        }
+        output.evidence.headline = headline
+        output.evidence.completeness = output.evidence.dataProblem == nil ? worse(current.flow.coverage.completeness, .complete) : .partial
+        output.evidence.figures.append(ToolFigure(label: "Average of the \(count) before", value: average, unit: unit, basis: .calculated, subjects: usual))
+        output.evidence.figures.append(ToolFigure(label: "Difference from the average", value: delta.difference, unit: unit, basis: .calculated,
+                                                  subjects: subjects + usual, isChange: true))
+        if let change = delta.percentChange {
+            output.evidence.figures.append(ToolFigure(label: "Percent difference from the average", value: change, unit: .percent, basis: .calculated,
+                                                      subjects: subjects + usual, isChange: true))
+        }
+        output.evidence.figures += (earlier.map { ($0.label, $0.span, $0.breakdown.net) } + [(scope.label, LedgerDaySpan(start, end), current.net)]).map {
+            ToolFigure(label: $0.0, value: $0.2, unit: unit, basis: .posted, subjects: [$0.0] + subjects, isDetail: true, span: $0.1)
+        }
+        return output
     }
 
     // MARK: One-off purchases
@@ -745,12 +923,12 @@ struct FinancialToolRunner {
             + "Without \(found.count == 1 ? "it" : "them"), spending would have been \(ToolFormat.money(later, code)) in \(compared.scopes.current.label) and \(ToolFormat.money(earlier, code)) in \(compared.scopes.baseline.label), "
             + (gap == 0 ? "the same amount." : "\(gap > 0 ? "up" : "down") \(ToolFormat.money(abs(gap), code)).")
         output.evidence.figures = [
-            ToolFigure(label: "\(compared.scopes.current.label), without one-offs", value: later, unit: unit, basis: .calculated, subjects: ["without"]),
-            ToolFigure(label: "\(compared.scopes.baseline.label), without one-offs", value: earlier, unit: unit, basis: .calculated, subjects: ["without"]),
+            ToolFigure(label: "\(compared.scopes.current.label), without one-offs", value: later, unit: unit, basis: .calculated, subjects: ["without"], span: LedgerDaySpan(compared.scopes.current)),
+            ToolFigure(label: "\(compared.scopes.baseline.label), without one-offs", value: earlier, unit: unit, basis: .calculated, subjects: ["without"], span: LedgerDaySpan(compared.scopes.baseline)),
             ToolFigure(label: "Change, without one-offs", value: gap, unit: unit, basis: .calculated, subjects: ["without"], isChange: true)
         ] + found.map {
             ToolFigure(label: "\($0.row.transaction.merchant), \($0.row.postedDay.isoString)", value: $0.amount, unit: unit, basis: .posted,
-                       subjects: [$0.row.transaction.merchant], isDetail: true)
+                       subjects: [$0.row.transaction.merchant], isDetail: true, span: LedgerDaySpan($0.row.postedDay, $0.row.postedDay))
         }
         output.evidence.notes += found.map {
             $0.isNew ? "\($0.row.transaction.merchant): no other purchase there in those records."
@@ -800,7 +978,7 @@ struct FinancialToolRunner {
                 }
                 figures += matches.prefix(10).map {
                     ToolFigure(label: "\($0.transaction.merchant), \($0.postedDay.isoString)", value: $0.transaction.amount, unit: unit,
-                               basis: .posted, subjects: [$0.transaction.merchant], isDetail: true)
+                               basis: .posted, subjects: [$0.transaction.merchant], isDetail: true, span: LedgerDaySpan($0.postedDay, $0.postedDay))
                 }
             }
             headline += "."
@@ -808,7 +986,7 @@ struct FinancialToolRunner {
         var output = evidence(request, headline: headline, period: scope.label, completeness: matches.isEmpty ? .missing : .complete,
                               calculation: "Posted transactions, including transfers unless you asked for purchases. Totals cover every match, even when the list is shortened.")
         // A substring such as "in" is too common to identify a figure.
-        output.figures = figures.map { var item = $0; if !item.isDetail, item.subjects.count == 1 { item.subjects = [] }; return item }
+        output.figures = figures.map { var item = $0; if !item.isDetail, item.subjects.count == 1 { item.subjects = [] }; if !item.isDetail { item.span = LedgerDaySpan(scope) }; return item }
         if let message = units.explanation { output.notes.append(message) }
         if scope.isPartial { output.notes.append("This period is still in progress.") }
         return ToolResult(evidence: output, rows: rows(matches), totalRows: matches.count)
@@ -862,7 +1040,7 @@ struct FinancialToolRunner {
         if case .code(let code)? = result.currency {
             output.figures += result.monthlyBreakdowns.filter(\.hasCoverage).map {
                 ToolFigure(label: "\($0.month.label()) essentials", value: $0.essentialNetExpenses, unit: .money(code), basis: .posted,
-                           subjects: [$0.month.label()], isDetail: true)
+                           subjects: [$0.month.label()], isDetail: true, span: LedgerDaySpan($0.month.firstDay, $0.month.lastDay))
             }
             let uncategorized = result.monthlyBreakdowns.reduce(Decimal.zero) { $0 + $1.unclassifiedOutflows }
             if uncategorized != 0 {

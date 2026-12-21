@@ -34,6 +34,8 @@ struct ConversationScope: Codable, Equatable, Sendable {
     var constraints: [String] = []
     /// The tool behind the last answer, so “And October?” repeats the same calculation.
     var lastTool: FinancialToolRequest?
+    /// The month the last answer pointed at, such as the most expensive one. “Why?” means this month.
+    var focus: ConversationPeriod?
 
     var isEmpty: Bool {
         topic == nil && category == nil && merchant == nil && accountName == nil
@@ -88,6 +90,7 @@ struct ConversationTurn: Identifiable, Equatable, Codable, Sendable {
     var memoryRevision: Int64?
     /// The steps behind an answer that took several reads.
     var investigation: Investigation?
+    var wording: ReplyWording?
 
     func isStale(currentRevision: Int64) -> Bool {
         status == .completed && !(sql.isEmpty && evidence.isEmpty) && ledgerRevision < currentRevision
@@ -134,6 +137,8 @@ struct ConversationPromptContext: Equatable, Sendable {
     var earlierQuestions: [String] = []
     /// What the chat was about before this message. “Those” in a change request means this.
     var priorScope = ConversationScope()
+    /// What the last few answers were based on, newest first, so “you said November” can be checked.
+    var recentEvidence: [ToolEvidence] = []
 }
 
 enum ConversationScopeResolver {
@@ -163,6 +168,24 @@ enum ConversationScopeResolver {
         priorScope: ConversationScope?,
         hasPriorTurns: Bool,
         now: Date = Date()
+    ) -> (scope: ConversationScope, clarification: String?) {
+        guard let corrected = ConversationCue.corrected(question) else {
+            return resolveStated(question: question, priorScope: priorScope, hasPriorTurns: hasPriorTurns, now: now)
+        }
+        var result = resolveStated(question: corrected, priorScope: priorScope, hasPriorTurns: hasPriorTurns, now: now)
+        // “What did I spend in November?” “No, I meant last year” means November of last year.
+        if let month = priorScope?.period?.month, let period = result.scope.period, period.month == nil, period.window == nil, period.year != priorScope?.period?.year,
+           let label = monthMap.first(where: { $0.month == month })?.label {
+            result.scope.period = makeMonthPeriod(year: period.year, month: month, monthName: label)
+        }
+        return result
+    }
+
+    private static func resolveStated(
+        question: String,
+        priorScope: ConversationScope?,
+        hasPriorTurns: Bool,
+        now: Date
     ) -> (scope: ConversationScope, clarification: String?) {
         let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
@@ -209,6 +232,7 @@ enum ConversationScopeResolver {
                 scope.year = nil
             }
         }
+        if topic != nil, !refersToPriorTurn(tokens), !isEllipticalFollowUp(lower) { scope.focus = nil }
 
         // 4. Detect comparisons, whether they name both periods or refer back to them.
         let namedPeriods = extractedMonths.count >= 2 ? extractedMonths : relativeComparison(lower, now: now)
@@ -220,6 +244,18 @@ enum ConversationScopeResolver {
             scope.previousPeriod = namedPeriods[0]
             scope.period = namedPeriods[1]
             scope.year = namedPeriods[1].year
+            return (scope, nil)
+        }
+        // “How does that compare with July?” sets the last answer's period against the one named.
+        if namedPeriods.isEmpty || namedPeriods.count == 1, namesComparison(tokens, lower), refersToPriorTurn(tokens),
+           let named = extractedMonths.first ?? extractRelativePeriod(lower, now: now),
+           let subject = prior.focus ?? prior.period, subject.label != named.label {
+            let ordered = [named, subject].sorted { $0.startUnix < $1.startUnix }
+            scope.isComparison = true
+            scope.previousPeriod = ordered[0]
+            scope.period = ordered[1]
+            scope.year = ordered[1].year
+            scope.focus = nil
             return (scope, nil)
         }
         if isComparisonRequest(lower) {
@@ -268,12 +304,14 @@ enum ConversationScopeResolver {
             }
             scope.period = newPeriod
             scope.year = newPeriod.year
+            scope.focus = nil
         } else if let explicitYear {
             let yearPeriod = makeYearPeriod(year: explicitYear)
             if let existingPeriod = scope.period, existingPeriod.label != yearPeriod.label {
                 scope.previousPeriod = existingPeriod
             }
             scope.period = yearPeriod
+            scope.focus = nil
         } else if namesOtherPeriod(tokens, lower) {
             // The question sets dates this resolver cannot express. Never answer it with old ones.
             scope.period = nil
@@ -520,6 +558,20 @@ enum ConversationContextBuilder {
         historyBudgetCharacters: Int,
         now: Date = Date(),
         memoryRevision: Int64? = nil
+    ) -> ConversationPromptContext {
+        var context = buildPrompt(question: question, turns: turns, priorScope: priorScope, historyBudgetCharacters: historyBudgetCharacters,
+                                  now: now, memoryRevision: memoryRevision)
+        context.recentEvidence = Array(turns.reversed().filter { $0.status == .completed }.prefix(3).flatMap(\.evidence).prefix(6))
+        return context
+    }
+
+    private static func buildPrompt(
+        question: String,
+        turns: [ConversationTurn],
+        priorScope: ConversationScope?,
+        historyBudgetCharacters: Int,
+        now: Date,
+        memoryRevision: Int64?
     ) -> ConversationPromptContext {
         let usableTurns = turns.filter { $0.status == .completed || $0.status == .clarification }
         let resolution = ConversationScopeResolver.resolve(

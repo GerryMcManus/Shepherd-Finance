@@ -6,7 +6,7 @@ enum LedgerArea: String, Codable, Sendable {
 
     init(_ tool: FinancialToolName) {
         self = switch tool {
-        case .spending, .compareSpending, .transactions, .oneOffs: .spending
+        case .spending, .compareSpending, .transactions, .oneOffs, .typical: .spending
         case .overview, .balances, .runway: .balances
         case .portfolio: .investments
         }
@@ -58,6 +58,12 @@ struct Investigation: Codable, Equatable, Sendable {
     var assumptions: [String] = []
     /// Set after the user answers a request to look outside spending.
     var declinedArea: LedgerArea?
+    /// The reads the app chose for an ordinary conversation. Nil for an investigation, which plans from its findings.
+    var planned: [FinancialToolRequest]?
+    /// Parts of the ledger the question itself covers. Approved extras are never added here.
+    var questionAreas: [LedgerArea]?
+
+    var isConversation: Bool { planned != nil }
 
     var canContinue: Bool {
         switch stop {
@@ -75,7 +81,7 @@ struct Investigation: Codable, Equatable, Sendable {
         case .stopped: return "You stopped this early.\(left)"
         case .ledgerChanged: return "Your ledger changed while Shepherd was working, so it stopped.\(left) Choose Retry to start again."
         case .modelUnavailable: return "The local model stopped responding, so nothing more was checked.\(left)"
-        case .needsApproval: return "Going further would mean reading more than your spending."
+        case .needsApproval: return isConversation ? "Going further would mean reading more than you asked about." : "Going further would mean reading more than your spending."
         case .declined: return "Shepherd didn’t read your \(declinedArea?.label ?? "other records")."
         }
     }
@@ -123,7 +129,8 @@ enum InvestigationIntent {
     static func parse(_ question: String, scope: ConversationScope, router: QuestionRouter) -> Parsed? {
         guard asksWhy(question) else { return nil }
         var text = QuestionRouter.normalize(question)
-        let refersBack = matches(text, #"\b(it|that|this|those)\b(?! (month|week|year|quarter)\b)"#)
+        // A bare “Why?” is about the last answer, like “Why did it go up?”.
+        let refersBack = matches(text, #"\b(it|that|this|those)\b(?! (month|week|year|quarter)\b)"#) || matches(text, #"^(but |and |so |ok |okay )?(why|how come)( though| so)?$"#)
         for pattern in [asking, up, down, #"\b(suddenly|really|unusually|unexpectedly|usual|normal|please|into|jumping|go|went|gone|costs?|costing)\b"#] {
             text = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
         }
@@ -131,7 +138,7 @@ enum InvestigationIntent {
             guard !matches(text, #"\b(income|earn|earned|salary|paid|net worth|worth|balances?|owe|owed|debts?|savings?|saved|surplus|portfolio|holdings?|investments?|stocks?|runway)\b"#) else { return nil }
             if refersBack {
                 switch scope.lastTool?.tool {
-                case .spending, .compareSpending, .oneOffs, .transactions: break
+                case .spending, .compareSpending, .oneOffs, .transactions, .typical: break
                 case nil: return .unclear("What should I look into? For example, ask why your spending changed last month, or why one category or merchant did.")
                 default: return nil
                 }
@@ -139,7 +146,9 @@ enum InvestigationIntent {
             text = "spending " + text
         }
 
-        let (period, baseline) = periods(in: question, scope: scope, router: router)
+        var (period, baseline) = periods(in: question, scope: scope, router: router)
+        // After “which month was highest?”, “why?” means that month and not the whole year.
+        if refersBack, baseline == nil, let focus = scope.focus { period = router.preset(focus) }
         var routed = scope
         // The router reads names. The dates are settled above.
         text = text.replacingOccurrences(of: #"\bthan\b"#, with: " ", options: .regularExpression)
@@ -203,6 +212,8 @@ struct InvestigationCoordinator: Sendable {
     let query: Query
     let currentRevision: @Sendable () async throws -> Int64
     var authorization: ReviewAuthorization?
+    /// What may be read without asking.
+    var areas: Set<LedgerArea> = [.spending]
     var promptBytes = 8_000
     var progress: SQLAnalystService.Progress?
 
@@ -309,7 +320,7 @@ struct InvestigationCoordinator: Sendable {
         return finish(.finished)
     }
 
-    private func obstacle(used: Int, draft: InvestigationDraft) async throws -> Investigation.Stop? {
+    func obstacle(used: Int, draft: InvestigationDraft) async throws -> Investigation.Stop? {
         try Task.checkCancellation()
         if ContinuousClock.now >= deadline { return .timedOut }
         if used >= budget { return .budget }
@@ -317,13 +328,13 @@ struct InvestigationCoordinator: Sendable {
         return nil
     }
 
-    private func read(_ request: FinancialToolRequest, into draft: inout InvestigationDraft, number: Int, chosenByModel: Bool) async {
+    func read(_ request: FinancialToolRequest, into draft: inout InvestigationDraft, number: Int, chosenByModel: Bool) async {
         let title = title(request)
         await progress?(.investigating(title, number, budget))
         let result = runner.run(request)
         // A list with no filter would otherwise hand over every purchase in the period.
         let isUnfiltered = request.tool == .transactions && request.category == nil && request.merchant == nil
-        let kept = Array(result.rows.prefix(min(isUnfiltered ? 10 : .max, rowsLeft(draft))))
+        let kept = Array(result.rows.prefix(min(isUnfiltered && (chosenByModel || !draft.record.isConversation) ? 10 : .max, rowsLeft(draft))))
         draft.record.steps.append(Investigation.Step(title: title, request: request, evidenceIndex: draft.evidence.count, rows: kept,
                                                      truncated: kept.count < result.totalRows, chosenByModel: chosenByModel))
         draft.evidence.append(result.evidence)
@@ -332,7 +343,7 @@ struct InvestigationCoordinator: Sendable {
         await progress?(.investigated(draft))
     }
 
-    private func rowsLeft(_ draft: InvestigationDraft) -> Int {
+    func rowsLeft(_ draft: InvestigationDraft) -> Int {
         max(0, Self.rowLimit - draft.record.steps.reduce(0) { $0 + $1.rows.count })
     }
 
@@ -345,7 +356,8 @@ struct InvestigationCoordinator: Sendable {
     }
 
     /// What still needs checking, worked out from the findings, so a continued run picks up where it ended.
-    private func leads(_ draft: InvestigationDraft) -> [FinancialToolRequest] {
+    func leads(_ draft: InvestigationDraft) -> [FinancialToolRequest] {
+        if let planned = draft.record.planned { return planned.filter { !isRepeat($0, in: draft) } }
         let base = draft.record.base
         guard let first = draft.evidence.first else { return [base] }
         guard canExplain(draft), let total = InvestigationWriter.change(first)?.value else { return [] }
@@ -370,8 +382,10 @@ struct InvestigationCoordinator: Sendable {
         switch request.tool {
         case .compareSpending: return name.isEmpty ? "Comparing posted purchases" : "Comparing \(name) by merchant"
         case .oneOffs: return "Looking for one-off purchases"
-        case .spending: return name.isEmpty ? "Adding up spending" : "Adding up \(name)"
-        case .transactions: return name.isEmpty ? "Listing the largest purchases" : "Listing \(name)"
+        case .typical: return name.isEmpty ? "Checking what a normal month costs" : "Checking what is normal for \(name)"
+        case .spending where request.grouping == .month: return "Adding up each month"
+        case .spending: return name.isEmpty ? (request.measure == .income ? "Adding up income" : "Adding up spending") : "Adding up \(name)"
+        case .transactions: return name.isEmpty ? (request.order == .largest ? "Listing the largest purchases" : "Listing recent transactions") : "Listing \(name)"
         case .overview, .balances, .runway, .portfolio: return "Reading \(request.tool.title.lowercased())"
         }
     }
@@ -383,7 +397,13 @@ struct InvestigationCoordinator: Sendable {
         case .compareSpending, .oneOffs:
             return SpendingAnalysis.comparisonScopes(current: request.period ?? .currentMonthToDate, baseline: request.baseline,
                                                      snapshot: runner.read.snapshot, asOf: runner.now, policy: runner.policy).map { [$0.current, $0.baseline] }
+        case .transactions where request.period == nil: return [runner.resolve(.trailing30Days)]
+        case .spending where request.period == nil && request.grouping == .month: return [runner.resolve(.trailing12Months)]
         case .spending, .transactions: return [runner.resolve(request.period ?? .currentMonthToDate)]
+        case .typical:
+            let scope = runner.resolve(request.period ?? .currentMonthToDate)
+            guard let start = scope.startDay, let end = scope.endDay else { return [scope] }
+            return [runner.resolve(.custom(start: start.yearMonth.addingMonths(-6).firstDay, end: end))]
         case .overview, .balances, .runway, .portfolio: return []
         }
     }
@@ -406,14 +426,14 @@ struct InvestigationCoordinator: Sendable {
     }
 
     /// Compares what would be read, so “last month” and “2026-11” count as the same request.
-    private func isRepeat(_ request: FinancialToolRequest, in draft: InvestigationDraft) -> Bool {
+    func isRepeat(_ request: FinancialToolRequest, in draft: InvestigationDraft) -> Bool {
         let wanted = signature(request)
         return draft.record.steps.contains { $0.request.map(signature) == wanted }
     }
 
-    private func permits(_ request: FinancialToolRequest) -> Bool {
+    func permits(_ request: FinancialToolRequest) -> Bool {
         let area = LedgerArea(request.tool)
-        if area == .spending { return true }
+        if areas.contains(area) { return true }
         guard let authorization, authorization.request.scope.area == area else { return false }
         return (try? authorization.check(scope: ReviewScope(snapshot: runner.read.snapshot, now: runner.now, policy: runner.policy, area: area))) != nil
     }
@@ -557,6 +577,7 @@ enum InvestigationWriter {
 
     static func answer(_ draft: InvestigationDraft) -> String {
         guard let first = draft.evidence.first else { return "Nothing was read before this ended." }
+        if draft.record.isConversation { return draft.evidence.map(\.headline).joined(separator: "\n\n") }
         let base = draft.record.base
         var parts = [first.headline]
         if let total = change(first)?.value, total != 0, first.hasEmptyPeriod != true {

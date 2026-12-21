@@ -98,13 +98,18 @@ struct QuestionRouter {
             if ranks { allowed.formUnion(["most", "largest", "biggest", "highest", "top"]) }
         } else if isFollowUp || (scope.lastTool != nil && scope.isComparison), var last = scope.lastTool {
             if scope.isComparison {
-                guard last.tool == .spending || last.tool == .compareSpending else { return nil }
+                guard [.spending, .compareSpending, .typical].contains(last.tool) else { return nil }
                 last.tool = .compareSpending
                 last.grouping = .category
-                allowed = ["compare", "difference", "between"]
+                allowed = ["compare", "compared", "difference", "between", "versus", "vs", "against"]
             } else if last.tool == .compareSpending {
                 last.tool = .spending
                 last.baseline = nil
+            } else if last.tool == .typical || last.tool == .oneOffs {
+                last.tool = .spending
+            } else if category != nil, LedgerArea(last.tool) != .spending {
+                // “What about groceries?” after the overview asks for a total the overview doesn't have.
+                last = FinancialToolRequest(tool: .spending, period: last.period)
             }
             request = last
         } else {
@@ -138,6 +143,8 @@ struct QuestionRouter {
             request.period = nil; request.baseline = nil
         case .overview, .transactions, .spending:
             request.period = scope.period.map(preset); request.baseline = nil
+        case .typical:
+            request.period = scope.period.map(preset) ?? request.period; request.baseline = nil
         case .compareSpending, .oneOffs:
             if scope.isComparison, let period = scope.period, let previous = scope.previousPeriod {
                 request.period = preset(period); request.baseline = preset(previous)
@@ -276,7 +283,7 @@ struct QuestionRouter {
         overview: net worth, income, spending and runway. balances: account balances and debts. runway: how long cash lasts.
         spending: totals; optional "measure" of spending, income, surplus or savings_rate; "group_by" of merchant to rank merchants, or month for each month's total.
         compare_spending: two periods; use "period" and "compare_to". transactions: find or list; "order" of recent or largest.
-        portfolio: holdings, value, returns and risk.
+        portfolio: holdings, value, returns and risk. typical: whether one month's spending was normal, against the months before it.
         Optional: "category", "merchant" and "account" text, and "period": this_month, last_month, last_30_days, this_year,
         last_12_months, all_time, YYYY, YYYY-MM or YYYY-MM-DD..YYYY-MM-DD.
         No tool calculates averages, counts or weekday patterns: write SQL for those, and otherwise only when no tool can answer. If the question needs the user's whole financial picture, return {"review":"short reason"}.

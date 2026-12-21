@@ -27,7 +27,7 @@ struct AnswerChart: Equatable {
     init?(evidence: ToolEvidence, byMonth: Bool = false) {
         var figures = evidence.figures.filter(\.isDetail)
         switch evidence.tool {
-        case .spending where byMonth:
+        case .spending where byMonth, .typical:
             // Months read in order, and there can be twelve of them.
             title = "By month"
             guard figures.count <= 13 else { return nil }
@@ -52,7 +52,7 @@ struct AnswerChart: Equatable {
               figures.allSatisfy({ $0.unit == unit && $0.value >= 0 }),
               figures.contains(where: { $0.value > 0 }) else { return nil }
         let isComparison = evidence.tool == .compareSpending
-        let shown = byMonth ? figures.count : Self.limit
+        let shown = byMonth || evidence.tool == .typical ? figures.count : Self.limit
         bars = figures.prefix(shown).enumerated().map { index, figure in
             Bar(label: figure.label, value: figure.value, display: figure.display,
                 isMuted: isComparison ? index == 1 : figure.label.hasSuffix("(owed)"))

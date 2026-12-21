@@ -106,10 +106,10 @@ struct ToolEvidenceDetails: View {
                 fact("Accounts", item.accounts)
                 fact("Read", item.retrievedAt.formatted(date: .abbreviated, time: .shortened))
             }
-            if !item.figures.isEmpty {
+            if !item.allFigures.isEmpty {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                    ForEach(item.figures.indices, id: \.self) { index in
-                        let figure = item.figures[index]
+                    ForEach(item.allFigures.indices, id: \.self) { index in
+                        let figure = item.allFigures[index]
                         GridRow {
                             Text(figure.label).lineLimit(2)
                             Text(figure.display).monospacedDigit().gridColumnAlignment(.trailing)
@@ -198,12 +198,14 @@ struct InvestigationEvidenceView: View {
                 Label("Not checked yet: \(investigation.remaining.formatted(.list(type: .and)))", systemImage: "circle.dashed")
                     .fixedSize(horizontal: false, vertical: true)
             }
-            DisclosureGroup("Assumptions") {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(investigation.assumptions, id: \.self) { Text("• \($0)").fixedSize(horizontal: false, vertical: true) }
+            if !investigation.assumptions.isEmpty {
+                DisclosureGroup("Assumptions") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(investigation.assumptions, id: \.self) { Text("• \($0)").fixedSize(horizontal: false, vertical: true) }
+                    }
+                    .padding(.top, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.top, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .textSelection(.enabled)

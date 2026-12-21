@@ -62,7 +62,7 @@ final class ReviewDetectionTests: XCTestCase {
             execute: { _ in XCTFail("Read the ledger with SQL"); return [] }, store: nil,
             toolbox: FinancialToolbox(load: { LedgerSnapshotRead(snapshot: snapshot, revision: 1) })
         )
-        await session.refreshModels()
+        await session.refreshModels(); session.briefAnswers = true
         session.selectModel("fake:9b")
         func ask(_ question: String) async -> ConversationTurn? {
             session.question = question

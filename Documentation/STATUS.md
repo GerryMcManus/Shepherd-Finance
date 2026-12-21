@@ -2,7 +2,7 @@
 
 [Roadmap](ROADMAP.md) · [Spec](SPEC.md) · [Prompts](PROMPTS.md)
 
-**Next chat** — [10B](PROMPTS.md#phase-10b). Phases 01–10 are verified. Before starting, do the short manual check in the last entry.
+**Next chat** — [11](PROMPTS.md#phase-11). Phases 01–10B are verified. Before starting, do the short manual check in the last entry.
 
 ## Phase tracker
 
@@ -20,7 +20,7 @@ Update the row after each chat. Use Planned, In progress, Blocked, Verified or D
 | [08](PROMPTS.md#phase-08) | Verified financial tools and review consent | Verified | Seven typed tools on the dashboard’s services, answer checks, one-time review approval, encrypted migration v10, full offline suite (164 tests, 2 opt-in skips), and unsigned Debug Mac build passed. |
 | [09](PROMPTS.md#phase-09) | Approved memory and change proposals | Verified | Typed previews with Apply, stale checks and undo, encrypted memory manager, migration v11, full offline suite (204 tests, 3 opt-in skips), and unsigned Debug Mac build passed. |
 | [10](PROMPTS.md#phase-10) | Multi-step investigations | Verified | Bounded coordinator, one-off detection, date-limited custom reads, step approvals, stop and continue, evidence panel, migration v12, 22 new tests (1 opt-in), full offline suite, unsigned Debug Mac build and a live 9B check passed. |
-| [10B](PROMPTS.md#phase-10b) | Conversational answers | Planned | Added 2026-12-21. Shepherd should chat, not just look things up. |
+| [10B](PROMPTS.md#phase-10b) | Conversational answers | Verified | Model-worded replies with every number checked, a tool loop on the phase 10 executor, Brief answers, migration v13, 29 new tests (1 opt-in), full offline suite, unsigned Debug Mac build and a live 9B conversation passed. |
 | [11](PROMPTS.md#phase-11) | Interactive charts and reports | Planned | — |
 | [12](PROMPTS.md#phase-12) | Goals and scenario planning | Planned | — |
 | [13](PROMPTS.md#phase-13) | Transaction intelligence and reviews | Planned | — |
@@ -257,3 +257,19 @@ QwenClient now distinguishes timeout, interruption and connection refusal and al
 - `spending` now has `group_by: month`. Questions such as “which month”, “each month”, “per month” and “monthly” rank every calendar month in the period, for spending or income. The default period is the past 12 months. The answer names the highest and lowest month, and the chart shows the months in calendar order.
 - Months with nothing posted aren't ranked, and the answer says which ones were left out. If pay filed as spending distorts a month, the answer says the ranking may be wrong, names the month, and the chart is hidden.
 - `testWhichMonthQuestionsRankEachMonth` covers routing, totals, empty months, order and the misfiled-pay warning. The full suite ran 233 tests in three parallel groups with 5 opt-in skips and no failures. The unsigned Debug Mac build passed.
+
+### 2026-12-21 · Phase 10B · Verified on branch phase-8 (on top of b2e18a3)
+
+- **Behaviour** — the selected model now writes every reply from what the app read. The router still picks the tool for questions it knows. Otherwise the model asks for one read at a time, or replies. Greetings, thanks and questions about Shepherd never load the ledger. Open questions read the overview, a comparison and, when asked what to look at, one-off purchases.
+- **Loop** — `Sources/AI/ConversationService.swift`. Each read goes through the phase 10 executor: read limit, repeat check, ledger revision and area approvals. A read in another area pauses with **Allow once / Not now**, and the reply uses what was already read. Reaching the limit offers **Continue**. Full reviews still ask first.
+- **Follow-ups** — `ConversationCue.swift` reads “is that normal?”, corrections and open questions with fixed rules. “Why?” after “which month was highest?” is about that month, and later questions stay on it. Two named categories are both read. New tool `typical` compares a month with the average of up to six earlier ones.
+- **Checks** — `ReplyCheck.swift` and `AnswerVerifier.swift`. Every amount, percentage, count and date must be in the evidence and fit the month, category or merchant named with it. A change can't be stated as an amount spent, nor the usual amount as the actual one. Differences, shares and totals of two categories are allowed only when `DerivedFigures` calculated them. Replies are also refused for guessed reasons, claimed actions, links, a category nobody looked up, “nothing recorded” without evidence, and leaving out a misfiled deposit.
+- **Fallback** — a failed reply is retried once with the specific problem. A second failure shows the template answer and a note. If the model stops responding, the template appears with its own note. Nothing is shown until it passes.
+- **Brief answers** — a toggle in model settings, off by default, restores the phase 10 sentences for all models.
+- **Schema** — migration `v13_reply_wording` adds `analyst_turns.reply_wording`. Older chats load unchanged. Back up before downgrading.
+- **Tests** — `Tests/ConversationPhase10BTests.swift` (29 tests, one opt-in) covers the acceptance conversation in ten turns, every kind of refused claim, retry and fallback, names containing numbers and instructions, the read limit, approvals, stopping, a ledger change, custom reads, the v12 to v13 upgrade, and screens in light, dark and narrow. The full suite ran 262 tests in three parallel groups with 6 opt-in skips and no failures. The unsigned Debug Mac build, `git diff --check` and the secret scan passed.
+- **Changed earlier tests** — the phase 08, 09, 10 and review-detection helpers now turn on Brief answers, because they assert the fixed sentences. Their assertions are unchanged.
+- **Live 9B check with fictional data** — eleven turns on `qwen3.5:9b`, warm. Seconds per turn in the last run: greeting 0.4, “How am I doing?” 1.1, highest month 2.4, “Why?” 5.9, groceries 1.5, “Is that normal?” 2.2, correction 1.8, empty month 3.4, credit score 4.1, “Anything I should look at?” 2.8, thanks 0.6. Over earlier runs the slowest turn was 9.2. In the last run ten of eleven replies were the model's own and “Why?” used the template. Full runs during development had zero to two fallbacks each. One small date rule was fixed after the last run and is covered offline.
+- **Decisions** — whole-dollar rounding is allowed from $100. Coarser rounding (“about $2,600”, “$2.6k”) and words like “half” are refused. A month with no records is never called $0.00.
+- **Gaps** — statements without a number are checked only by patterns, so the 9B model can still word a true figure awkwardly or link facts loosely. Correct replies are sometimes refused and replaced. Not checked: the signed running app, keyboard use, VoiceOver, larger models and large real ledgers.
+- **Manual check** — say “Hi”, then ask “How am I doing?”, “What month had the highest spending this year?”, “Why?”, “What about groceries?” and “No, I meant October”. Compare the amounts with **Calculated by Shepherd**. Turn on **Brief answers** and ask again. Next eligible prompt is [11](PROMPTS.md#phase-11).

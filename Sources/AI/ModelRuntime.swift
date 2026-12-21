@@ -107,6 +107,8 @@ enum AnalystProgress: Equatable, Sendable {
     /// The app's own result, ready before the model's optional comment has been checked.
     case calculated(String)
     case choosingStep
+    case writing
+    case rewording
     case investigating(String, Int, Int)
     /// Verified findings so far, kept if the user stops.
     case investigated(InvestigationDraft)
@@ -119,6 +121,8 @@ enum AnalystProgress: Equatable, Sendable {
         case .summarizing: "Checking the wording against the results"
         case .calculating, .calculated, .investigated: "Calculating from your ledger"
         case .choosingStep: "Deciding what to check next"
+        case .writing: "Writing a reply"
+        case .rewording: "Correcting the wording"
         case .investigating(let title, let read, let limit): "\(title) · read \(read) of up to \(limit)"
         case .reviewing(let step, let total): "Reviewing, step \(step) of \(total)"
         }

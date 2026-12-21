@@ -66,7 +66,7 @@ final class ProposalsPhase09Tests: XCTestCase {
             execute: { try await database.executeReadOnly(sql: $0) }, store: database, clock: { Self.today },
             toolbox: FinancialToolbox(load: { try await database.readLedgerSnapshot() }, policy: Self.policy, clock: { Self.today }),
             executeReview: { try await database.executeReadOnly(sql: $0, access: .approvedReview) }, changes: database)
-        await session.refreshModels()
+        await session.refreshModels(); session.briefAnswers = true
         session.selectModel("fake:9b")
         return session
     }
@@ -585,7 +585,7 @@ final class ProposalsPhase09Tests: XCTestCase {
             provider: QwenClient(), defaults: UserDefaults(suiteName: UUID().uuidString)!,
             execute: { try await database.executeReadOnly(sql: $0) }, store: database, clock: { Self.today },
             toolbox: FinancialToolbox(load: { try await database.readLedgerSnapshot() }, policy: Self.policy, clock: { Self.today }), changes: database)
-        await session.refreshModels()
+        await session.refreshModels(); session.briefAnswers = true
         session.selectModel(ProcessInfo.processInfo.environment["TEST_QWEN_MODEL"] ?? QwenClient.defaultModel)
         for question in ["The Green Market stuff should be labelled as groceries", "Could you fix Zed Person so it's a transfer?"] {
             let turn = try await ask(session, question)

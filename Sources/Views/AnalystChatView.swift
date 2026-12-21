@@ -5,6 +5,7 @@ final class AnalystSession {
     private static let preference = "analyst.selectedModel"
     private static let modePreference = "analyst.mode."
     private static let settingsPreference = "analyst.runtime."
+    private static let briefPreference = "analyst.briefAnswers"
     private let provider: any LocalModelProvider
     private let defaults: UserDefaults
     private let execute: SQLAnalystService.Execute
@@ -95,6 +96,7 @@ final class AnalystSession {
         let initialModel = defaults.string(forKey: Self.preference) ?? QwenClient.defaultModel
         selectedModel = initialModel
         mode = defaults.string(forKey: Self.modePreference + initialModel).flatMap(AnalystMode.init(rawValue:)) ?? .balanced
+        briefAnswers = defaults.bool(forKey: Self.briefPreference)
     }
 
     var activeThread: ConversationThread? {
@@ -140,6 +142,9 @@ final class AnalystSession {
             defaults.set(mode.rawValue, forKey: Self.modePreference + selectedModel)
         }
     }
+
+    /// Uses the app's own fixed sentences instead of a reply worded by the model. Applies to every model.
+    var briefAnswers: Bool { didSet { defaults.set(briefAnswers, forKey: Self.briefPreference) } }
 
     var settings: ModelRuntimeSettings {
         get { storedSettings(for: selectedModel, mode: mode) }
@@ -548,6 +553,7 @@ final class AnalystSession {
         guard let thread = activeThread, let index = turns.firstIndex(where: { $0.id == turn.id }) else { return }
         turns[index].status = status
         turns[index].answer = text
+        turns[index].wording = nil
         turns[index].updatedAt = clock()
         answer = text
         let previous = turns.last(where: { $0.status == .completed || $0.status == .clarification })?.scope
@@ -655,7 +661,7 @@ final class AnalystSession {
         )
 
         let service = SQLAnalystService(provider: provider, model: turnModel, settings: requestSettings, mode: turnMode,
-                                        toolbox: toolbox, memory: memory, offersChanges: changes != nil,
+                                        toolbox: toolbox, memory: memory, offersChanges: changes != nil, briefAnswers: briefAnswers,
                                         execute: execute, executeReview: executeReview, executeInvestigation: executeInvestigation)
 
         do {
@@ -704,6 +710,7 @@ final class AnalystSession {
                 edited.memoryID = suggestion?.id
                 edited.memoryRevision = memoryRevision
                 edited.investigation = output.investigation
+                edited.wording = output.wording
                 edited.elapsedMilliseconds = elapsedMs
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -731,7 +738,8 @@ final class AnalystSession {
                     proposalID: preview?.id,
                     memoryID: suggestion?.id,
                     memoryRevision: memoryRevision,
-                    investigation: output.investigation
+                    investigation: output.investigation,
+                    wording: output.wording
                 )
                 turns.append(freshTurn)
                 updatedTurn = freshTurn
@@ -783,6 +791,7 @@ final class AnalystSession {
                 edited.evidence = []
                 edited.memoryRevision = nil
                 edited.investigation = nil
+                edited.wording = nil
                 edited.ledgerRevision = answeredRevision
                 edited.updatedAt = now
                 turns[existingIndex] = edited
@@ -886,7 +895,7 @@ final class AnalystSession {
         turn.answer = output.answer; turn.status = output.status; turn.model = turnModel; turn.mode = turnMode
         turn.sql = ""; turn.rows = []; turn.truncated = output.truncated; turn.scope = output.resolvedScope
         turn.evidence = output.evidence; turn.ledgerRevision = liveFindings.revision; turn.investigation = output.investigation
-        turn.memoryRevision = nil; turn.updatedAt = now
+        turn.memoryRevision = nil; turn.wording = nil; turn.updatedAt = now
         turn.elapsedMilliseconds = startedAt.map { Int($0.duration(to: .now) / .milliseconds(1)) }
         if let old { turns[old] = turn } else { turns.append(turn) }
         (answer, sql, rows, failed) = (turn.answer, "", [], false)
@@ -967,9 +976,9 @@ struct AnalystChatView: View {
     private static let columnWidth: CGFloat = 740
 
     private let examples = [
-        "How much did I spend this month?",
+        "How am I doing this month?",
         "Why did my spending go up from last month?",
-        "Which merchants did I spend the most with in the past 30 days?",
+        "Which month did I spend the most this year?",
         "What is the balance of each account?"
     ]
 

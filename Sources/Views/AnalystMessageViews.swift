@@ -30,7 +30,7 @@ struct ReplyRow<Content: View>: View {
     }
 }
 
-/// One saved reply. The app's calculated result leads, then the checked comment, then the detail.
+/// One saved reply, worded by the model once its numbers were checked, or by the app. The detail follows.
 struct AnswerView<Review: View>: View {
     let turn: ConversationTurn
     let isStale: Bool
@@ -64,6 +64,12 @@ struct AnswerView<Review: View>: View {
                 }
             case .completed, .clarification, .cancelled:
                 AnswerText(text: turn.answer, result: turn.evidence.count == 1 || turn.investigation != nil ? turn.evidence.first?.headline : nil)
+            }
+            if let notice = turn.wording?.notice {
+                Label(notice, systemImage: "text.badge.checkmark")
+                    .font(.caption)
+                    .foregroundStyle(ShepherdPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if turn.status == .completed {
                 if let chart = AnswerChart(turn: turn) { AnswerChartView(chart: chart) }
@@ -356,6 +362,14 @@ struct AnalystSettingsView: View {
             }
             .textFieldStyle(.roundedBorder)
             .labelsHidden()
+            .disabled(session.working)
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle("Brief answers", isOn: $session.briefAnswers)
+                Text("Shows Shepherd’s standard sentences instead of a written reply. The figures are the same.")
+                    .font(.caption)
+                    .foregroundStyle(ShepherdPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             .disabled(session.working)
             Button("Use \(session.mode.rawValue) defaults") { session.resetSettingsForMode() }
                 .disabled(session.working)

@@ -86,7 +86,7 @@ final class InvestigationsPhase10Tests: XCTestCase {
             executeReview: { queries.value.append($0); return [] },
             executeInvestigation: { sql, _ in queries.value.append(sql); return [["n": "3"]] }
         )
-        await session.refreshModels()
+        await session.refreshModels(); session.briefAnswers = true
         session.selectModel("fake:9b")
         session.mode = mode
         if let readLimit { var settings = session.settings; settings.readLimit = readLimit; session.settings = settings }
@@ -350,7 +350,7 @@ final class InvestigationsPhase10Tests: XCTestCase {
             provider: ScriptedModel(), defaults: UserDefaults(suiteName: UUID().uuidString)!, execute: { _ in [] }, store: database, clock: { Spike.today },
             toolbox: FinancialToolbox(load: { try await database.readLedgerSnapshot() }, policy: Spike.policy, clock: { Spike.today },
                                       revision: { try await database.fetchLedgerRevision() }))
-        await session.loadConversations(); await session.refreshModels(); session.selectModel("fake:9b")
+        await session.loadConversations(); await session.refreshModels(); session.briefAnswers = true; session.selectModel("fake:9b")
         session.mode = .fast
         var settings = session.settings; settings.readLimit = 2; session.settings = settings
         let first = try await ask(session, why)
@@ -444,7 +444,7 @@ final class InvestigationsPhase10Tests: XCTestCase {
             provider: ScriptedModel(), defaults: UserDefaults(suiteName: UUID().uuidString)!, execute: { _ in [] }, store: nil, clock: { Spike.today },
             toolbox: FinancialToolbox(load: { try await Task.sleep(for: .milliseconds(300)); return LedgerSnapshotRead(snapshot: snapshot.value, revision: 1) },
                                       policy: Spike.policy, clock: { Spike.today }, revision: { 1 }))
-        await slow.refreshModels(); slow.selectModel("fake:9b")
+        await slow.refreshModels(); slow.briefAnswers = true; slow.selectModel("fake:9b")
         slow.question = why
         slow.beginAsk(clearDraftOnSuccess: true)
         try await Task.sleep(for: .milliseconds(50))
@@ -574,7 +574,7 @@ final class InvestigationsPhase10Tests: XCTestCase {
             provider: QwenClient(), defaults: UserDefaults(suiteName: UUID().uuidString)!, execute: { queries.value.append($0); return [] }, store: nil,
             clock: { Spike.today }, toolbox: FinancialToolbox(load: { LedgerSnapshotRead(snapshot: snapshot, revision: 1) }, policy: Spike.policy, clock: { Spike.today }),
             executeReview: { queries.value.append($0); return [] }, executeInvestigation: { sql, _ in queries.value.append(sql); return [["n": "1"]] })
-        await session.refreshModels()
+        await session.refreshModels(); session.briefAnswers = true
         session.selectModel(ProcessInfo.processInfo.environment["TEST_QWEN_MODEL"] ?? QwenClient.defaultModel)
         for question in [why, "What made my groceries jump in November?"] {
             session.newThread()

@@ -2,7 +2,7 @@
 
 [Product and engineering spec](SPEC.md) · [Copyable chat prompts](PROMPTS.md) · [Progress and handoffs](STATUS.md)
 
-**Phases 01–10 verified · Next up [Phase 10B — Conversational answers](PROMPTS.md#phase-10b).** Checkpoint C is underway. See [STATUS](STATUS.md) for evidence.
+**Phases 01–10B verified · Next up [Phase 11 — Interactive charts and reports](PROMPTS.md#phase-11).** Checkpoint C is complete. See [STATUS](STATUS.md) for evidence.
 
 Phase 10B was added after phase 10. Answers were correct but read like lookups: the model was mostly skipped and replies came from fixed sentences. 10B makes the model write every reply while Swift keeps every number verified. Later phases build on how answers work, so it comes before phase 11.
 
