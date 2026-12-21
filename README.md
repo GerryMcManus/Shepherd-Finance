@@ -10,11 +10,23 @@
 
 | View | What you can do |
 | --- | --- |
-| Dashboard | Review recorded balances and cash flow. Set a checking or savings balance manually. |
+| Dashboard | Filter by date preset, custom range, or account to inspect recorded and historical net worth, monthly income vs. expenses, category drill-downs, savings rate, emergency runway, transfers, pending items, and balance exceptions. Set a checking or savings balance manually. |
 | Transactions | Import bank and brokerage CSV files. Search by merchant or category. |
 | Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. |
 | Analyst | Choose an installed local model, get a plain-English answer and expand the underlying data or read-only SQL. |
 | Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. |
+
+## Shared financial calculations
+
+Pure Swift financial calculation services (`Sources/Finance/`) provide deterministic `Decimal` calculations across recorded and historical net worth, posted movement, income, gross and net expenses, category drill-downs, operating surplus, operating savings rate, emergency runway, and portfolio summaries:
+
+- **Units and currency safety**: Amounts keep full `Decimal` precision internally; display rounding helpers use 2 decimal places (`.bankers`) for currency, 2 decimal places (`.plain`) for percentages, and 1 decimal place (`.plain`) for runway months. Combined totals across mixed or unknown currencies are withheld with an explanation instead of assuming an exchange rate.
+- **Dates and ledger days**: Scopes use inclusive local start and exclusive next-day end, preserving midnight-UTC imported ledger days (`00:00:00 UTC`) and end-of-day observations (`23:59:59 UTC`) across time zones, leap days, and daylight-saving transitions. Partial periods compare elapsed days against matching prior elapsed portions.
+- **Net worth and history**: Assets minus liabilities are summed once using explicit debt sign normalization (preserving credit card overpayments, never double-negating signed debt, and never adding holdings on top of brokerage balances). Missing balances, unknown debt signs, stale observations (over 30 days by default), and inactive accounts are surfaced explicitly. Historical net worth never projects today’s balance backward when earlier observations are missing, and carries forward prior observations whenever an interval has an unresolved reconciliation discrepancy.
+- **Cash flow, transfers, refunds, and pending**: Confirmed internal transfers and card payments (`isTransfer` or approved transfer candidates) are excluded from household income and expenses even across month boundaries while remaining inside per-account posted movement. Identified expense refunds offset expenses in the refund period while keeping gross purchases and refunds visible. Loan proceeds, principal repayments, and asset trades are separated from ordinary operating surplus, unclassified rows stay visible separately by default, and open pending outflows never double-count against matched postings.
+- **Savings rate and runway**: Operating savings rate divides operating surplus by positive external income (preserving negative savings rates and marking nonpositive income or insufficient coverage unavailable). Emergency runway defaults to eligible active checking and savings balances divided by the 3-month average of net essential expenses over complete prior calendar months, explaining missing history, unknown essentials, or nonpositive denominators.
+
+> **Dashboard integration:** `Dashboard` reads directly from `DashboardReport` and `FinancialMetricsService` so every metric, chart, coverage pill, and drill-down transaction list reflects the same deterministic calculations. Ask Shepherd SQL tool routing remains in the upcoming verified tools phase.
 
 ## Optional Gmail connection
 
@@ -82,6 +94,7 @@ Conversations and per-turn evidence (**View data** and **View SQL**) are saved i
 ## Import a statement
 
 - **Transactions → Import CSV** lets you choose a CSV format, account, and file. Choose **Bank** for transaction dates and debit/credit columns, **Posted activity** for posting dates and amounts, or **Brokerage** for activity with run dates. Before writing, Shepherd stages the import to show parsed, new, duplicate, conflicting, and skipped counts, the date range, sign interpretation, and net posted movement, and lets you resolve overlapping or conflicting rows. Commits are atomic and can be rolled back later from **Reconcile → Import History**. Use a consistent account name for repeat imports. Only use posted transactions. Transaction imports leave balances unchanged.
+- **Transactions → Scan folder…** scans all non-hidden `.csv` and `.tsv` files in a selected folder, automatically detects supported formats (**Bank**, **Posted activity**, **Brokerage**, **Brokerage positions**, and **Investment trades**), matches files to existing or newly proposed accounts (keeping ambiguous, unresolved, or unsupported files excluded until reviewed), stages intra-batch overlaps and conflicts sequentially, and commits all checked files atomically in one transaction.
 - **Transactions → Reconcile** reviews detected cross-account transfer and credit card payment candidates (including cross-month, competing, fee-adjusted, split, and one-sided items), lets you approve, reject, or undo transfer flags atomically while preserving prior flags, and lets you record dated balance observations (with explicit signed vs. positive-debt conventions) to compare opening balance plus posted movements against closing balance. Discrepancies stay visible without automatic balancing entries, pending transactions are excluded, and brokerage valuation changes are separated from cash flows.
 - **Show Inbox in Finder** opens `~/Library/Application Support/LocalFinanceApp/Inbox/`. The app watches this folder after unlock. Wait for each file to finish copying, then select it and confirm the import. Original files stay in place and remain readable outside the encrypted database.
 - **Portfolio → Import positions or trades** expects a complete USD Positions export. Select and verify each account separately. Import replaces its previous holdings and sets its balance to the sum of exported values, including cash positions. An incomplete export or omitted liabilities can make this differ from the brokerage balance.

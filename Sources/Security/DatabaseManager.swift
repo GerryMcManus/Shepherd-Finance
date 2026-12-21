@@ -298,33 +298,49 @@ actor DatabaseManager {
     func importBrokeragePositions(account: Account, brokerageNumber: String, holdings: [Holding], importedAt: Date = Date()) throws {
         guard let writer else { throw DatabaseError.locked }
         try writer.write { db in
-            let linked: String? = try String.fetchOne(db, sql: "SELECT brokerageNumber FROM brokerage_account_links WHERE accountID = ?", arguments: [account.id.uuidString])
-            guard linked == nil || linked == brokerageNumber else { throw CSVError.invalid("This account is linked to a different brokerage account.") }
-            let other: String? = try String.fetchOne(db, sql: "SELECT accountID FROM brokerage_account_links WHERE brokerageNumber = ?", arguments: [brokerageNumber])
-            guard other == nil || other == account.id.uuidString else { throw CSVError.invalid("This brokerage account is already linked to another account.") }
-            try db.execute(sql: "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET balance=excluded.balance", arguments: [account.id.uuidString, account.name, account.institution, account.kind.rawValue, "\(account.balance)", account.isActive])
-            try db.execute(sql: "INSERT INTO brokerage_account_links VALUES (?, ?) ON CONFLICT(accountID) DO NOTHING", arguments: [account.id.uuidString, brokerageNumber])
-            try db.execute(sql: """
-                INSERT INTO portfolio_records (accountID, day, imported_at, value) VALUES (?, ?, ?, ?)
-                ON CONFLICT(accountID, day) DO UPDATE SET imported_at=excluded.imported_at, value=excluded.value
-                """, arguments: [account.id.uuidString, MarketDay.date(importedAt).timeIntervalSince1970,
-                                   importedAt.timeIntervalSince1970, account.balance.description])
-            let observation = BalanceObservation(
-                accountID: account.id,
-                effectiveDate: importedAt,
-                cutoffBoundary: .endOfDay,
-                recordedAt: importedAt,
-                rawAmount: account.balance,
-                accountKind: account.kind,
-                debtConvention: .signed,
-                currency: "USD",
-                sourceKind: .brokerageSnapshot,
-                provenance: "brokerage:\(brokerageNumber)"
+            try Self.importBrokeragePositionsInTransaction(
+                db,
+                account: account,
+                brokerageNumber: brokerageNumber,
+                holdings: holdings,
+                importedAt: importedAt
             )
-            try Self.insertBalanceObservation(db, observation: observation)
-            try db.execute(sql: "DELETE FROM holdings WHERE accountID = ?", arguments: [account.id.uuidString])
-            for h in holdings { try db.execute(sql: "INSERT INTO holdings (id, accountID, symbol, name, quantity, costBasis, marketPrice, currentValue) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", arguments: [h.id.uuidString, h.accountID.uuidString, h.symbol, h.name, h.quantity.map { "\($0)" } ?? "", h.costBasis.map { "\($0)" } ?? "", h.marketPrice.map { "\($0)" }, h.currentValue.map { "\($0)" }]) }
         }
+    }
+
+    private static func importBrokeragePositionsInTransaction(
+        _ db: Database,
+        account: Account,
+        brokerageNumber: String,
+        holdings: [Holding],
+        importedAt: Date = Date()
+    ) throws {
+        let linked: String? = try String.fetchOne(db, sql: "SELECT brokerageNumber FROM brokerage_account_links WHERE accountID = ?", arguments: [account.id.uuidString])
+        guard linked == nil || linked == brokerageNumber else { throw CSVError.invalid("This account is linked to a different brokerage account.") }
+        let other: String? = try String.fetchOne(db, sql: "SELECT accountID FROM brokerage_account_links WHERE brokerageNumber = ?", arguments: [brokerageNumber])
+        guard other == nil || other == account.id.uuidString else { throw CSVError.invalid("This brokerage account is already linked to another account.") }
+        try db.execute(sql: "INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET balance=excluded.balance", arguments: [account.id.uuidString, account.name, account.institution, account.kind.rawValue, "\(account.balance)", account.isActive])
+        try db.execute(sql: "INSERT INTO brokerage_account_links VALUES (?, ?) ON CONFLICT(accountID) DO NOTHING", arguments: [account.id.uuidString, brokerageNumber])
+        try db.execute(sql: """
+            INSERT INTO portfolio_records (accountID, day, imported_at, value) VALUES (?, ?, ?, ?)
+            ON CONFLICT(accountID, day) DO UPDATE SET imported_at=excluded.imported_at, value=excluded.value
+            """, arguments: [account.id.uuidString, MarketDay.date(importedAt).timeIntervalSince1970,
+                               importedAt.timeIntervalSince1970, account.balance.description])
+        let observation = BalanceObservation(
+            accountID: account.id,
+            effectiveDate: importedAt,
+            cutoffBoundary: .endOfDay,
+            recordedAt: importedAt,
+            rawAmount: account.balance,
+            accountKind: account.kind,
+            debtConvention: .signed,
+            currency: "USD",
+            sourceKind: .brokerageSnapshot,
+            provenance: "brokerage:\(brokerageNumber)"
+        )
+        try Self.insertBalanceObservation(db, observation: observation)
+        try db.execute(sql: "DELETE FROM holdings WHERE accountID = ?", arguments: [account.id.uuidString])
+        for h in holdings { try db.execute(sql: "INSERT INTO holdings (id, accountID, symbol, name, quantity, costBasis, marketPrice, currentValue) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", arguments: [h.id.uuidString, h.accountID.uuidString, h.symbol, h.name, h.quantity.map { "\($0)" } ?? "", h.costBasis.map { "\($0)" } ?? "", h.marketPrice.map { "\($0)" }, h.currentValue.map { "\($0)" }]) }
     }
     func executeReadOnly(sql: String) async throws -> LedgerResult {
         guard let reader else { throw DatabaseError.locked }
@@ -557,22 +573,26 @@ extension DatabaseManager {
     func addInvestmentHistory(_ batch: InvestmentHistoryImport, accountID: UUID) throws -> Int {
         guard let writer else { throw DatabaseError.locked }
         return try writer.write { db in
-            let linked = try String.fetchOne(db, sql: "SELECT brokerageNumber FROM brokerage_account_links WHERE accountID = ?",
-                                             arguments: [accountID.uuidString])
-            guard let linked, batch.accountNumber == nil || batch.accountNumber == linked,
-                  batch.trades.allSatisfy({ $0.key.accountID == accountID }) else {
-                throw CSVError.invalid("This activity does not match the selected positions account. Check the export and account.")
-            }
-            let additions = InvestmentTrade.additions(batch.trades, existing: try Self.readInvestmentTrades(db))
-            let insert = try db.makeStatement(sql: """
-                INSERT INTO investment_trades (id, accountID, symbol, day, kind, shares, amount) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """)
-            for row in additions {
-                try insert.execute(arguments: [row.id.uuidString, accountID.uuidString, row.key.symbol,
-                    row.day.timeIntervalSince1970, row.kind.rawValue, row.shares.description, row.amount.description])
-            }
-            return additions.count
+            try Self.addInvestmentHistoryInTransaction(db, batch: batch, accountID: accountID)
         }
+    }
+
+    private static func addInvestmentHistoryInTransaction(_ db: Database, batch: InvestmentHistoryImport, accountID: UUID) throws -> Int {
+        let linked = try String.fetchOne(db, sql: "SELECT brokerageNumber FROM brokerage_account_links WHERE accountID = ?",
+                                         arguments: [accountID.uuidString])
+        guard let linked, batch.accountNumber == nil || batch.accountNumber == linked,
+              batch.trades.allSatisfy({ $0.key.accountID == accountID }) else {
+            throw CSVError.invalid("This activity does not match the selected positions account. Check the export and account.")
+        }
+        let additions = InvestmentTrade.additions(batch.trades, existing: try Self.readInvestmentTrades(db))
+        let insert = try db.makeStatement(sql: """
+            INSERT INTO investment_trades (id, accountID, symbol, day, kind, shares, amount) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """)
+        for row in additions {
+            try insert.execute(arguments: [row.id.uuidString, accountID.uuidString, row.key.symbol,
+                row.day.timeIntervalSince1970, row.kind.rawValue, row.shares.description, row.amount.description])
+        }
+        return additions.count
     }
 
     func removeInvestmentTrade(_ trade: InvestmentTrade) throws {
@@ -853,6 +873,16 @@ extension DatabaseManager {
         today: Date = PendingTransaction.ledgerDay(.now)
     ) async throws -> ImportBatchRecord {
         guard let writer else { throw DatabaseError.locked }
+        return try await writer.write { db in
+            try Self.commitStagedImportInTransaction(db, staged: staged, today: today)
+        }
+    }
+
+    private static func commitStagedImportInTransaction(
+        _ db: Database,
+        staged: StagedTransactionImport,
+        today: Date
+    ) throws -> ImportBatchRecord {
         let now = Date()
         let batch = ImportBatchRecord(
             id: staged.id,
@@ -874,93 +904,91 @@ extension DatabaseManager {
             rolledBackAt: nil
         )
 
-        try await writer.write { db in
+        try db.execute(sql: """
+            INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+            """, arguments: [
+                staged.account.id.uuidString, staged.account.name, staged.account.institution,
+                staged.account.kind.rawValue, "\(staged.account.balance)", staged.account.isActive
+            ])
+
+        try db.execute(sql: """
+            INSERT INTO import_batches (
+                id, account_id, source_type, source_name, file_fingerprint, status,
+                parsed_count, new_count, duplicate_count, conflict_count, skipped_count,
+                date_start, date_end, sign_summary, balance_effect, created_at, rolled_back_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """, arguments: [
+                batch.id.uuidString, batch.accountID.uuidString, batch.sourceType, batch.sourceName,
+                batch.fileFingerprint, batch.status, batch.parsedCount, batch.newCount,
+                batch.duplicateCount, batch.conflictCount, batch.skippedCount,
+                batch.dateStart?.timeIntervalSince1970, batch.dateEnd?.timeIntervalSince1970,
+                batch.signSummary, batch.balanceEffect, batch.createdAt.timeIntervalSince1970
+            ])
+
+        var changed = 0
+        let encoder = JSONEncoder()
+
+        func insertNew(_ t: Transaction, derivedSourceID: String? = nil) throws {
+            let effectiveSource = derivedSourceID ?? t.sourceID
             try db.execute(sql: """
-                INSERT INTO accounts VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+                INSERT INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [
-                    staged.account.id.uuidString, staged.account.name, staged.account.institution,
-                    staged.account.kind.rawValue, "\(staged.account.balance)", staged.account.isActive
+                    t.id.uuidString, t.accountID.uuidString, t.postedAt.timeIntervalSince1970,
+                    t.merchant, "\(t.amount)", t.category, t.memo, effectiveSource,
+                    t.needsReview, t.isTransfer
                 ])
-
+            changed += db.changesCount
             try db.execute(sql: """
-                INSERT INTO import_batches (
-                    id, account_id, source_type, source_name, file_fingerprint, status,
-                    parsed_count, new_count, duplicate_count, conflict_count, skipped_count,
-                    date_start, date_end, sign_summary, balance_effect, created_at, rolled_back_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                """, arguments: [
-                    batch.id.uuidString, batch.accountID.uuidString, batch.sourceType, batch.sourceName,
-                    batch.fileFingerprint, batch.status, batch.parsedCount, batch.newCount,
-                    batch.duplicateCount, batch.conflictCount, batch.skippedCount,
-                    batch.dateStart?.timeIntervalSince1970, batch.dateEnd?.timeIntervalSince1970,
-                    batch.signSummary, batch.balanceEffect, batch.createdAt.timeIntervalSince1970
-                ])
+                INSERT INTO import_batch_items (batch_id, transaction_id, action, previous_row_json)
+                VALUES (?, ?, 'inserted', NULL)
+                """, arguments: [batch.id.uuidString, t.id.uuidString])
+        }
 
-            var changed = 0
-            let encoder = JSONEncoder()
+        for t in staged.newTransactions {
+            try insertNew(t)
+        }
 
-            func insertNew(_ t: Transaction, derivedSourceID: String? = nil) throws {
-                let effectiveSource = derivedSourceID ?? t.sourceID
+        for conflict in staged.conflicts {
+            switch conflict.resolution {
+            case .skip:
+                continue
+            case .importAsNew:
+                let derived: String?
+                if conflict.reason == .sameSourceDifferentContent, let sid = conflict.incoming.sourceID {
+                    derived = "\(sid)|sep|\(conflict.incoming.id.uuidString)"
+                } else {
+                    derived = conflict.incoming.sourceID
+                }
+                try insertNew(conflict.incoming, derivedSourceID: derived)
+            case .replaceExisting:
+                guard let existingRow = try Row.fetchOne(db, sql: "SELECT * FROM transactions WHERE id = ?", arguments: [conflict.existing.id.uuidString]) else {
+                    throw CSVError.invalid("The conflicting transaction is no longer in the ledger.")
+                }
+                let previous = Self.transaction(existingRow)
+                let previousData = try encoder.encode(previous)
                 try db.execute(sql: """
-                    INSERT INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    UPDATE transactions
+                    SET postedAt = ?, merchant = ?, amount = ?, category = COALESCE(?, category),
+                        memo = COALESCE(?, memo)
+                    WHERE id = ?
                     """, arguments: [
-                        t.id.uuidString, t.accountID.uuidString, t.postedAt.timeIntervalSince1970,
-                        t.merchant, "\(t.amount)", t.category, t.memo, effectiveSource,
-                        t.needsReview, t.isTransfer
+                        conflict.incoming.postedAt.timeIntervalSince1970,
+                        conflict.incoming.merchant,
+                        "\(conflict.incoming.amount)",
+                        conflict.incoming.category,
+                        conflict.incoming.memo,
+                        conflict.existing.id.uuidString
                     ])
                 changed += db.changesCount
                 try db.execute(sql: """
                     INSERT INTO import_batch_items (batch_id, transaction_id, action, previous_row_json)
-                    VALUES (?, ?, 'inserted', NULL)
-                    """, arguments: [batch.id.uuidString, t.id.uuidString])
+                    VALUES (?, ?, 'replaced', ?)
+                    """, arguments: [batch.id.uuidString, conflict.existing.id.uuidString, previousData])
             }
+        }
 
-            for t in staged.newTransactions {
-                try insertNew(t)
-            }
-
-            for conflict in staged.conflicts {
-                switch conflict.resolution {
-                case .skip:
-                    continue
-                case .importAsNew:
-                    let derived: String?
-                    if conflict.reason == .sameSourceDifferentContent, let sid = conflict.incoming.sourceID {
-                        derived = "\(sid)|sep|\(conflict.incoming.id.uuidString)"
-                    } else {
-                        derived = conflict.incoming.sourceID
-                    }
-                    try insertNew(conflict.incoming, derivedSourceID: derived)
-                case .replaceExisting:
-                    guard let existingRow = try Row.fetchOne(db, sql: "SELECT * FROM transactions WHERE id = ?", arguments: [conflict.existing.id.uuidString]) else {
-                        throw CSVError.invalid("The conflicting transaction is no longer in the ledger.")
-                    }
-                    let previous = Self.transaction(existingRow)
-                    let previousData = try encoder.encode(previous)
-                    try db.execute(sql: """
-                        UPDATE transactions
-                        SET postedAt = ?, merchant = ?, amount = ?, category = COALESCE(?, category),
-                            memo = COALESCE(?, memo)
-                        WHERE id = ?
-                        """, arguments: [
-                            conflict.incoming.postedAt.timeIntervalSince1970,
-                            conflict.incoming.merchant,
-                            "\(conflict.incoming.amount)",
-                            conflict.incoming.category,
-                            conflict.incoming.memo,
-                            conflict.existing.id.uuidString
-                        ])
-                    changed += db.changesCount
-                    try db.execute(sql: """
-                        INSERT INTO import_batch_items (batch_id, transaction_id, action, previous_row_json)
-                        VALUES (?, ?, 'replaced', ?)
-                        """, arguments: [batch.id.uuidString, conflict.existing.id.uuidString, previousData])
-                }
-            }
-
-            if changed > 0 {
-                try Self.reconcilePending(db, today: today)
-            }
+        if changed > 0 {
+            try Self.reconcilePending(db, today: today)
         }
         return batch
     }
@@ -1130,55 +1158,59 @@ extension DatabaseManager {
     func syncTransferCandidates() async throws -> [TransferCandidate] {
         guard let writer else { throw DatabaseError.locked }
         return try await writer.write { db in
-            let accounts = try Row.fetchAll(db, sql: "SELECT * FROM accounts").map { r in
-                Account(id: UUID(uuidString: r["id"])!, name: r["name"], institution: r["institution"], kind: AccountKind(rawValue: r["kind"])!, balance: Decimal(string: r["balance"])!, isActive: r["isActive"])
-            }
-            let transactions = try Row.fetchAll(db, sql: "SELECT * FROM transactions ORDER BY postedAt DESC").map(Self.transaction)
-            let existing = try Self.readTransferCandidates(db)
-            let detected = TransferCandidateDetector.detect(accounts: accounts, transactions: transactions, existingDecisions: existing)
-
-            let detectedIDs = Set(detected.map { $0.id.uuidString })
-            for old in existing where !detectedIDs.contains(old.id.uuidString) && old.status == .pendingReview {
-                try db.execute(sql: "DELETE FROM transfer_candidates WHERE id = ?", arguments: [old.id.uuidString])
-            }
-
-            for candidate in detected {
-                let reasonCode = Self.encodeUncertainty(candidate.uncertaintyReason)
-                try db.execute(sql: """
-                    INSERT INTO transfer_candidates (
-                        id, kind, outflow_id, secondary_outflow_id, inflow_id, amount,
-                        fee_difference, crosses_month, requires_review, uncertainty_reason,
-                        evidence, status, prev_outflow_is_transfer, prev_secondary_outflow_is_transfer,
-                        prev_inflow_is_transfer, decided_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        kind = excluded.kind,
-                        crosses_month = excluded.crosses_month,
-                        requires_review = excluded.requires_review,
-                        uncertainty_reason = excluded.uncertainty_reason,
-                        evidence = excluded.evidence
-                    """, arguments: [
-                        candidate.id.uuidString,
-                        candidate.kind.rawValue,
-                        candidate.outflowID?.uuidString,
-                        candidate.secondaryOutflowID?.uuidString,
-                        candidate.inflowID?.uuidString,
-                        candidate.amount.description,
-                        candidate.feeDifference?.description,
-                        candidate.crossesMonth ? 1 : 0,
-                        candidate.requiresReview ? 1 : 0,
-                        reasonCode,
-                        candidate.evidence,
-                        candidate.status.rawValue,
-                        candidate.previousOutflowIsTransfer.map { $0 ? 1 : 0 },
-                        candidate.previousSecondaryOutflowIsTransfer.map { $0 ? 1 : 0 },
-                        candidate.previousInflowIsTransfer.map { $0 ? 1 : 0 },
-                        candidate.decidedAt?.timeIntervalSince1970,
-                        candidate.createdAt.timeIntervalSince1970
-                    ])
-            }
-            return try Self.readTransferCandidates(db)
+            try Self.syncTransferCandidatesInTransaction(db)
         }
+    }
+
+    private static func syncTransferCandidatesInTransaction(_ db: Database) throws -> [TransferCandidate] {
+        let accounts = try Row.fetchAll(db, sql: "SELECT * FROM accounts").map { r in
+            Account(id: UUID(uuidString: r["id"])!, name: r["name"], institution: r["institution"], kind: AccountKind(rawValue: r["kind"])!, balance: Decimal(string: r["balance"])!, isActive: r["isActive"])
+        }
+        let transactions = try Row.fetchAll(db, sql: "SELECT * FROM transactions ORDER BY postedAt DESC").map(Self.transaction)
+        let existing = try Self.readTransferCandidates(db)
+        let detected = TransferCandidateDetector.detect(accounts: accounts, transactions: transactions, existingDecisions: existing)
+
+        let detectedIDs = Set(detected.map { $0.id.uuidString })
+        for old in existing where !detectedIDs.contains(old.id.uuidString) && old.status == .pendingReview {
+            try db.execute(sql: "DELETE FROM transfer_candidates WHERE id = ?", arguments: [old.id.uuidString])
+        }
+
+        for candidate in detected {
+            let reasonCode = Self.encodeUncertainty(candidate.uncertaintyReason)
+            try db.execute(sql: """
+                INSERT INTO transfer_candidates (
+                    id, kind, outflow_id, secondary_outflow_id, inflow_id, amount,
+                    fee_difference, crosses_month, requires_review, uncertainty_reason,
+                    evidence, status, prev_outflow_is_transfer, prev_secondary_outflow_is_transfer,
+                    prev_inflow_is_transfer, decided_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    crosses_month = excluded.crosses_month,
+                    requires_review = excluded.requires_review,
+                    uncertainty_reason = excluded.uncertainty_reason,
+                    evidence = excluded.evidence
+                """, arguments: [
+                    candidate.id.uuidString,
+                    candidate.kind.rawValue,
+                    candidate.outflowID?.uuidString,
+                    candidate.secondaryOutflowID?.uuidString,
+                    candidate.inflowID?.uuidString,
+                    candidate.amount.description,
+                    candidate.feeDifference?.description,
+                    candidate.crossesMonth ? 1 : 0,
+                    candidate.requiresReview ? 1 : 0,
+                    reasonCode,
+                    candidate.evidence,
+                    candidate.status.rawValue,
+                    candidate.previousOutflowIsTransfer.map { $0 ? 1 : 0 },
+                    candidate.previousSecondaryOutflowIsTransfer.map { $0 ? 1 : 0 },
+                    candidate.previousInflowIsTransfer.map { $0 ? 1 : 0 },
+                    candidate.decidedAt?.timeIntervalSince1970,
+                    candidate.createdAt.timeIntervalSince1970
+                ])
+        }
+        return try Self.readTransferCandidates(db)
     }
 
     func fetchTransferCandidates() async throws -> [TransferCandidate] {
@@ -1313,5 +1345,166 @@ extension DatabaseManager {
             return .feeDifference(dec)
         }
         return nil
+    }
+}
+
+struct BatchFolderCommitResult: Equatable, Sendable {
+    var committedFiles: Int
+    var newTransactions: Int
+    var replacedTransactions: Int
+    var skippedTransactions: Int
+    var duplicateTransactions: Int
+    var positionsImported: Int
+    var investmentTradesAdded: Int
+    var batchIDs: [UUID]
+    var transferCandidatesCount: Int
+}
+
+extension DatabaseManager {
+    func fetchBrokerageLinks() async throws -> [UUID: String] {
+        guard let writer else { throw DatabaseError.locked }
+        return try await writer.read { db in
+            var links: [UUID: String] = [:]
+            let rows = try Row.fetchAll(db, sql: "SELECT accountID, brokerageNumber FROM brokerage_account_links")
+            for row in rows {
+                if let accStr: String = row["accountID"],
+                   let id = UUID(uuidString: accStr),
+                   let number: String = row["brokerageNumber"] {
+                    links[id] = number
+                }
+            }
+            return links
+        }
+    }
+
+    @discardableResult
+    func commitBatchFolderImport(
+        _ plan: BatchFolderImportPlan,
+        today: Date = PendingTransaction.ledgerDay(.now),
+        importedAt: Date = Date()
+    ) async throws -> BatchFolderCommitResult {
+        guard let writer else { throw DatabaseError.locked }
+        let selected = plan.items.filter(\.included)
+        for item in selected {
+            if item.selectedAccount == nil {
+                throw CSVError.invalid("Choose an account or uncheck “\(item.fileName)” before committing.")
+            }
+            if let error = item.errorMessage {
+                throw CSVError.invalid("Fix or uncheck “\(item.fileName)”: \(error)")
+            }
+        }
+        let commitItems = selected.filter(\.canCommit)
+        guard !commitItems.isEmpty else {
+            throw CSVError.invalid("No new transactions, positions, or investment trades are ready to commit.")
+        }
+
+        return try await writer.write { db in
+            var committedFiles = 0
+            var newTransactions = 0
+            var replacedTransactions = 0
+            var skippedTransactions = 0
+            var duplicateTransactions = 0
+            var positionsImported = 0
+            var investmentTradesAdded = 0
+            var batchIDs: [UUID] = []
+
+            for item in commitItems where item.format == .brokeragePositions {
+                guard var account = item.selectedAccount, let snapshot = item.positionsSnapshot else { continue }
+                account.balance = snapshot.total
+                let holdings = snapshot.positions.map {
+                    Holding(
+                        accountID: account.id,
+                        symbol: $0.symbol,
+                        name: $0.name,
+                        quantity: $0.quantity,
+                        costBasis: $0.costBasis,
+                        marketPrice: $0.price,
+                        currentValue: $0.value
+                    )
+                }
+                try Self.importBrokeragePositionsInTransaction(
+                    db,
+                    account: account,
+                    brokerageNumber: snapshot.number,
+                    holdings: holdings,
+                    importedAt: importedAt
+                )
+                positionsImported += holdings.count
+                committedFiles += 1
+            }
+
+            for item in commitItems where item.format == .investmentHistory {
+                guard let account = item.selectedAccount, let history = item.investmentHistory else { continue }
+                let added = try Self.addInvestmentHistoryInTransaction(db, batch: history, accountID: account.id)
+                investmentTradesAdded += added
+                committedFiles += 1
+            }
+
+            for item in commitItems {
+                guard [.bank, .postedActivity, .brokerageTransactions].contains(item.format),
+                      let staged = item.stagedTransactions else { continue }
+                let batch = try Self.commitStagedImportInTransaction(db, staged: staged, today: today)
+                batchIDs.append(batch.id)
+                newTransactions += staged.newCount
+                replacedTransactions += staged.replacedCount
+                skippedTransactions += staged.skippedCount
+                duplicateTransactions += staged.duplicateCount
+                committedFiles += 1
+            }
+
+            let candidates = try Self.syncTransferCandidatesInTransaction(db)
+            return BatchFolderCommitResult(
+                committedFiles: committedFiles,
+                newTransactions: newTransactions,
+                replacedTransactions: replacedTransactions,
+                skippedTransactions: skippedTransactions,
+                duplicateTransactions: duplicateTransactions,
+                positionsImported: positionsImported,
+                investmentTradesAdded: investmentTradesAdded,
+                batchIDs: batchIDs,
+                transferCandidatesCount: candidates.count
+            )
+        }
+    }
+}
+
+// MARK: - Phase 06: Shared Financial Snapshot Bridge
+
+extension DatabaseManager {
+    func fetchCategories() async throws -> [LedgerCategoryRecord] {
+        guard let writer else { throw DatabaseError.locked }
+        return try await writer.read { db in
+            try Row.fetchAll(db, sql: "SELECT id, name, parent_group, monthly_budget FROM categories ORDER BY id ASC")
+                .map { row in
+                    let budgetRaw: String? = row["monthly_budget"]
+                    return LedgerCategoryRecord(
+                        id: row["id"],
+                        name: row["name"],
+                        parentGroup: row["parent_group"],
+                        monthlyBudget: budgetRaw.flatMap { Decimal(string: $0, locale: Locale(identifier: "en_US_POSIX")) }
+                    )
+                }
+        }
+    }
+
+    func fetchFinancialSnapshot() async throws -> FinancialLedgerSnapshot {
+        let accounts = try fetchAccounts()
+        let transactions = try fetchTransactions()
+        let pending = try fetchPending()
+        let holdings = try fetchHoldings()
+        let observations = try await fetchBalanceObservations()
+        let candidates = try await fetchTransferCandidates()
+        let categories = try await fetchCategories()
+        let portfolio = try portfolioData(symbols: Set(holdings.compactMap(\.ticker)))
+        return FinancialLedgerSnapshot(
+            accounts: accounts,
+            transactions: transactions,
+            pendingTransactions: pending,
+            balanceObservations: observations,
+            transferCandidates: candidates,
+            holdings: holdings,
+            portfolio: portfolio,
+            categories: categories
+        )
     }
 }

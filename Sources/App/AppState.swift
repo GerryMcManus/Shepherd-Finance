@@ -12,7 +12,10 @@ final class AppState: ObservableObject {
     @Published var balanceObservations: [BalanceObservation] = []
     @Published var transferCandidates: [TransferCandidate] = []
     @Published var importBatches: [ImportBatchRecord] = []
+    @Published var categories: [LedgerCategoryRecord] = []
     @Published var stagedImport: StagedTransactionImport?
+    @Published var batchFolderImport: BatchFolderImportPlan?
+    private var activeBatchFolderScope: URL?
     @Published var marketStatus: String?
     @Published private(set) var refreshingMarket = false
     @Published var errorMessage: String?
@@ -33,6 +36,7 @@ final class AppState: ObservableObject {
             balanceObservations = try await database.fetchBalanceObservations()
             transferCandidates = try await database.syncTransferCandidates()
             importBatches = try await database.fetchImportBatches()
+            categories = try await database.fetchCategories()
             await loadPortfolio()
             isUnlocked = true
             do { try inbox.start { [weak self] in self?.refreshInbox() } } catch { errorMessage = "Unable to watch Inbox: \(error.localizedDescription)" }
@@ -40,6 +44,19 @@ final class AppState: ObservableObject {
     }
     var spending: SpendingSummary {
         SpendingSummary(accounts: accounts, posted: transactions, pending: pending.map(\.item))
+    }
+
+    var financialSnapshot: FinancialLedgerSnapshot {
+        FinancialLedgerSnapshot(
+            accounts: accounts,
+            transactions: transactions,
+            pendingTransactions: pending.map(\.item),
+            balanceObservations: balanceObservations,
+            transferCandidates: transferCandidates,
+            holdings: holdings,
+            portfolio: portfolio,
+            categories: categories
+        )
     }
 
     /// Entry point for authenticated, parsed alerts. Never write alerts to the posted ledger.
@@ -59,6 +76,7 @@ final class AppState: ObservableObject {
             balanceObservations = try await database.fetchBalanceObservations()
             transferCandidates = try await database.syncTransferCandidates()
             importBatches = try await database.fetchImportBatches()
+            categories = try await database.fetchCategories()
         } catch { errorMessage = error.localizedDescription }
     }
     func saveCreditUnionBalance(name: String, kind: AccountKind, balance: Decimal, existingID: UUID?) async throws {
@@ -168,6 +186,71 @@ final class AppState: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
+    func scanFolderForImport(_ folderURL: URL) async {
+        guard isUnlocked else {
+            errorMessage = "Unlock Shepherd before scanning a folder."
+            return
+        }
+        clearBatchFolderImport()
+        if folderURL.startAccessingSecurityScopedResource() {
+            activeBatchFolderScope = folderURL
+        }
+        do {
+            let links = try await database.fetchBrokerageLinks()
+            let plan = try BatchFolderScanner.scan(
+                folderURL: folderURL,
+                existingAccounts: accounts,
+                existingTransactions: transactions,
+                brokerageLinks: links
+            )
+            if plan.items.isEmpty {
+                clearBatchFolderImport()
+                notice = "No CSV or TSV files found in “\(folderURL.lastPathComponent)”."
+                return
+            }
+            batchFolderImport = plan
+        } catch {
+            clearBatchFolderImport()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func clearBatchFolderImport() {
+        batchFolderImport = nil
+        if let scope = activeBatchFolderScope {
+            scope.stopAccessingSecurityScopedResource()
+            activeBatchFolderScope = nil
+        }
+    }
+
+    func commitBatchFolderImport(_ plan: BatchFolderImportPlan) async {
+        do {
+            let outstanding = Set(pending.map(\.id))
+            let result = try await database.commitBatchFolderImport(plan)
+            clearBatchFolderImport()
+            await refresh()
+            if result.positionsImported > 0 || result.investmentTradesAdded > 0 {
+                await loadPortfolio()
+            }
+            let matched = outstanding.subtracting(pending.map(\.id)).count
+            var parts: [String] = []
+            if result.newTransactions > 0 || result.replacedTransactions > 0 {
+                parts.append("\(result.newTransactions) new, \(result.replacedTransactions) replaced, \(result.skippedTransactions) skipped transactions")
+            }
+            if result.positionsImported > 0 {
+                parts.append("\(result.positionsImported) positions")
+            }
+            if result.investmentTradesAdded > 0 {
+                parts.append("\(result.investmentTradesAdded) investment trades")
+            }
+            if matched > 0 {
+                parts.append("matched \(matched) pending")
+            }
+            let summary = parts.isEmpty ? "No changes applied" : parts.joined(separator: "; ")
+            notice = "Imported \(result.committedFiles) file(s) from \(plan.folderURL.lastPathComponent): \(summary). Cash account balances remain unchanged."
+        } catch { errorMessage = error.localizedDescription }
+    }
+
     func rollbackImportBatch(_ batchID: UUID) async {
         do {
             try await database.rollbackImportBatch(id: batchID)
@@ -218,7 +301,9 @@ final class AppState: ObservableObject {
             balanceObservations = []
             transferCandidates = []
             importBatches = []
+            categories = []
             stagedImport = nil
+            clearBatchFolderImport()
             marketStatus = nil
             notice = "All accounts, transactions, holdings, reconciliation records, and saved conversations have been cleared."
         } catch {

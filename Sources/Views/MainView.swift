@@ -31,7 +31,7 @@ struct MainView: View {
             sidebar
             Group {
                 switch selection {
-                case .dashboard: DashboardView(selection: $selection)
+                case .dashboard: DashboardView(selection: $selection, transactionQuery: $search)
                 case .transactions: TransactionsView(query: $search)
                 case .portfolio: PortfolioView()
                 case .analyst: AnalystChatView(session: analyst)

@@ -39,12 +39,18 @@ struct TransactionsView: View {
                     }
                     Button("Pending (\(state.pending.count))") { showingPending = true }
                 }
-                if !state.transactions.isEmpty { importButton }
+                if !state.transactions.isEmpty {
+                    scanFolderButton
+                    importButton
+                }
             }
             if state.transactions.isEmpty {
                 LedgerPlaceholder(artwork: ShepherdArtwork.statements, title: "Import your first statement",
-                                  detail: "Choose a bank or brokerage CSV from your Mac or your Inbox.") {
-                    importButton
+                                  detail: "Choose a bank or brokerage CSV, or scan a whole folder of statements at once.") {
+                    HStack(spacing: 12) {
+                        scanFolderButton
+                        importButton
+                    }
                 }
             } else {
                 let results = filtered
@@ -72,6 +78,9 @@ struct TransactionsView: View {
         .sheet(isPresented: $showingImport) { importSheet }
         .sheet(item: $state.stagedImport) { staged in
             StagedImportReviewSheet(staged: staged)
+        }
+        .sheet(item: $state.batchFolderImport) { plan in
+            BatchFolderReviewSheet(plan: plan)
         }
     }
 
@@ -132,6 +141,15 @@ struct TransactionsView: View {
         .shepherdPanel(padding: 8)
     }
 
+    private var scanFolderButton: some View {
+        Button {
+            chooseFolder()
+        } label: {
+            Label("Scan folder…", systemImage: "folder.badge.plus")
+        }
+        .buttonStyle(.bordered)
+    }
+
     private var importButton: some View {
         Button {
             state.refreshInbox()
@@ -190,6 +208,7 @@ struct TransactionsView: View {
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Cancel") { showingImport = false }.keyboardShortcut(.cancelAction)
+                Button("Scan folder…") { showingImport = false; chooseFolder() }
                 Spacer()
                 let missingName = accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button("Choose CSV…") { chooseFile() }.disabled(missingName)
@@ -199,6 +218,16 @@ struct TransactionsView: View {
         }
         .padding(24)
         .frame(width: 500)
+    }
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Scan Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await state.scanFolderForImport(url) }
+        }
     }
     private func chooseFile() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.commaSeparatedText, .tabSeparatedText, .plainText]; panel.allowsMultipleSelection = false
@@ -317,6 +346,297 @@ struct LegacyInstitutionPicker: View {
                 Text(category == "Credit union" ? "Posted activity" : category).tag(Optional<String>.none)
                 ForEach(labels.sorted(), id: \.self) { Text($0).tag(Optional($0)) }
             }
+        }
+    }
+}
+
+struct BatchFolderReviewSheet: View {
+    @EnvironmentObject private var state: AppState
+    @State var plan: BatchFolderImportPlan
+    @State private var creatingAccountForItemID: UUID?
+    @State private var newAccountName = ""
+    @State private var newAccountKind: AccountKind = .checking
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Review scanned folder").font(.title2.weight(.semibold))
+                    Text(plan.folderURL.path)
+                        .font(.caption)
+                        .foregroundStyle(ShepherdPalette.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+            }
+
+            summaryPanel
+
+            List {
+                ForEach(plan.items.indices, id: \.self) { index in
+                    itemRow(index: index)
+                        .padding(.vertical, 4)
+                }
+            }
+            .frame(minHeight: 300, maxHeight: 420)
+
+            HStack(spacing: 12) {
+                Button("Cancel") { state.clearBatchFolderImport() }
+                    .keyboardShortcut(.cancelAction)
+                Text("Unresolved files remain excluded until you assign an account. All selected files commit together.")
+                    .font(.caption)
+                    .foregroundStyle(ShepherdPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Commit \(plan.readyCount) file(s)") {
+                    Task { await state.commitBatchFolderImport(plan) }
+                }
+                .buttonStyle(ShepherdActionStyle())
+                .disabled(!plan.items.contains(where: \.canCommit))
+            }
+        }
+        .padding(24)
+        .frame(width: 760)
+    }
+
+    private var summaryPanel: some View {
+        let readyItems = plan.items.filter(\.canCommit)
+        let totalNewTx = readyItems.compactMap(\.stagedTransactions?.newCount).reduce(0, +)
+        let totalConflicts = readyItems.compactMap(\.stagedTransactions?.conflictCount).reduce(0, +)
+        let totalPositions = readyItems.compactMap { $0.positionsSnapshot?.positions.count }.reduce(0, +)
+        let totalTrades = readyItems.compactMap { $0.investmentHistory?.trades.count }.reduce(0, +)
+
+        return Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+            GridRow {
+                Text("Files: \(plan.items.count)")
+                Text("Ready: \(plan.readyCount)")
+                Text("Needs review: \(plan.needsAttentionCount)")
+                    .foregroundStyle(plan.needsAttentionCount > 0 ? Color.orange : Color.primary)
+                Text("Unsupported: \(plan.unsupportedCount)")
+                    .foregroundStyle(plan.unsupportedCount > 0 ? ShepherdPalette.secondary : Color.primary)
+            }
+            .monospacedDigit()
+            .font(.callout.weight(.medium))
+
+            GridRow {
+                Text("New tx: \(totalNewTx)")
+                Text("Conflicts: \(totalConflicts)")
+                    .foregroundStyle(totalConflicts > 0 ? Color.orange : Color.primary)
+                Text("Positions: \(totalPositions)")
+                Text("Trades: \(totalTrades)")
+            }
+            .monospacedDigit()
+            .font(.caption)
+            .foregroundStyle(ShepherdPalette.secondary)
+        }
+        .shepherdPanel(padding: 12)
+    }
+
+    @ViewBuilder
+    private func itemRow(index: Int) -> some View {
+        let item = plan.items[index]
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Toggle("", isOn: Binding(
+                    get: { plan.items[index].included },
+                    set: { newValue in
+                        plan.items[index].included = newValue
+                        plan = BatchFolderScanner.restagePlan(plan)
+                    }
+                ))
+                .labelsHidden()
+                .disabled(item.format == .unsupported || item.selectedAccount == nil || item.errorMessage != nil)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.fileName).font(.headline)
+                        Text(item.format.rawValue)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ShepherdPalette.surface, in: Capsule())
+                        if item.isNewAccount && item.selectedAccount != nil {
+                            Text("New account")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    let subtitle: String = {
+                        if let error = item.errorMessage { return error }
+                        if item.accountMatch.needsReview, let assigned = item.selectedAccount {
+                            return "Assigned to “\(assigned.name)” (\(assigned.kind.rawValue))"
+                        }
+                        return item.accountMatch.reason
+                    }()
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(item.errorMessage != nil || (item.accountMatch.needsReview && item.selectedAccount == nil) ? Color.orange : ShepherdPalette.secondary)
+                }
+
+                Spacer()
+
+                itemMetricsBadge(for: item)
+            }
+
+            if item.format != .unsupported {
+                HStack(spacing: 10) {
+                    Picker("Account", selection: Binding(
+                        get: { plan.items[index].selectedAccount?.id },
+                        set: { newID in
+                            if let newID, let chosen = plan.availableAccounts.first(where: { $0.id == newID }) {
+                                plan.items[index].selectedAccount = chosen
+                                plan.items[index].included = true
+                            } else {
+                                plan.items[index].selectedAccount = nil
+                                plan.items[index].included = false
+                            }
+                            plan = BatchFolderScanner.restagePlan(plan)
+                        }
+                    )) {
+                        Text("Choose account…").tag(Optional<UUID>.none)
+                        ForEach(plan.availableAccounts) { account in
+                            Text("\(account.name) (\(account.kind.rawValue))").tag(Optional(account.id))
+                        }
+                    }
+                    .frame(maxWidth: 320)
+
+                    Button("New account…") {
+                        creatingAccountForItemID = item.id
+                        newAccountName = ""
+                        newAccountKind = suggestedKind(for: item.format)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if creatingAccountForItemID == item.id {
+                    newAccountInlineForm(itemIndex: index, format: item.format)
+                }
+
+                if let staged = item.stagedTransactions, !staged.conflicts.isEmpty {
+                    DisclosureGroup("Resolve \(staged.conflicts.count) conflicting item(s)") {
+                        ForEach(staged.conflicts.indices, id: \.self) { cIndex in
+                            let conflict = staged.conflicts[cIndex]
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(conflict.reason.label): \(conflict.existing.merchant) · \(conflict.existing.amount.currency) vs \(conflict.incoming.merchant) · \(conflict.incoming.amount.currency)")
+                                    .font(.caption)
+                                Picker("Resolution", selection: Binding(
+                                    get: {
+                                        plan.items[index].stagedTransactions?.conflicts[cIndex].resolution ?? .skip
+                                    },
+                                    set: { resolution in
+                                        plan.items[index].stagedTransactions?.conflicts[cIndex].resolution = resolution
+                                        plan = BatchFolderScanner.restagePlan(plan)
+                                    }
+                                )) {
+                                    ForEach(ImportConflictResolution.allCases, id: \.self) { Text($0.label).tag($0) }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                    .font(.caption)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func itemMetricsBadge(for item: BatchFolderItem) -> some View {
+        switch item.format {
+        case .bank, .postedActivity, .brokerageTransactions:
+            if let staged = item.stagedTransactions {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(staged.newCount) new · \(staged.duplicateCount) dup")
+                        .font(.callout.weight(.medium))
+                        .monospacedDigit()
+                    if staged.conflictCount > 0 {
+                        Text("\(staged.conflictCount) conflict(s)")
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
+                    } else if staged.newCount == 0 && staged.replacedCount == 0 {
+                        Text("Already imported")
+                            .font(.caption)
+                            .foregroundStyle(ShepherdPalette.secondary)
+                    }
+                }
+            } else {
+                Text("Unstaged").font(.caption).foregroundStyle(ShepherdPalette.secondary)
+            }
+        case .brokeragePositions:
+            if let snapshot = item.positionsSnapshot {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(snapshot.positions.count) positions")
+                        .font(.callout.weight(.medium))
+                        .monospacedDigit()
+                    Text(snapshot.total.currency)
+                        .font(.caption)
+                        .foregroundStyle(ShepherdPalette.secondary)
+                }
+            }
+        case .investmentHistory:
+            if let history = item.investmentHistory {
+                Text("\(history.trades.count) trades")
+                    .font(.callout.weight(.medium))
+                    .monospacedDigit()
+            } else {
+                Text("Needs positions account")
+                    .font(.caption)
+                    .foregroundStyle(ShepherdPalette.secondary)
+            }
+        case .unsupported:
+            Text("Skipped")
+                .font(.caption)
+                .foregroundStyle(ShepherdPalette.secondary)
+        }
+    }
+
+    private func newAccountInlineForm(itemIndex: Int, format: BatchCSVFormat) -> some View {
+        let allowedKinds: [AccountKind] = format == .brokeragePositions || format == .investmentHistory
+            ? [.brokerage, .retirement]
+            : AccountKind.allCases
+        return HStack(spacing: 8) {
+            TextField("New account name", text: $newAccountName)
+                .textFieldStyle(.roundedBorder)
+            Picker("Kind", selection: $newAccountKind) {
+                ForEach(allowedKinds, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .labelsHidden()
+            .frame(width: 140)
+            Button("Create") {
+                let trimmed = newAccountName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                let balance = plan.items[itemIndex].positionsSnapshot?.total ?? 0
+                let fresh = Account(
+                    name: trimmed,
+                    institution: format == .postedActivity ? "Credit union" : format.rawValue,
+                    kind: allowedKinds.contains(newAccountKind) ? newAccountKind : (allowedKinds.first ?? .checking),
+                    balance: balance
+                )
+                plan.items[itemIndex].selectedAccount = fresh
+                plan.items[itemIndex].included = true
+                creatingAccountForItemID = nil
+                plan = BatchFolderScanner.restagePlan(plan)
+            }
+            .disabled(newAccountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel") { creatingAccountForItemID = nil }
+        }
+        .padding(8)
+        .shepherdPanel(padding: 8)
+    }
+
+    private func suggestedKind(for format: BatchCSVFormat) -> AccountKind {
+        switch format {
+        case .brokeragePositions, .investmentHistory, .brokerageTransactions:
+            return .brokerage
+        case .postedActivity:
+            return .savings
+        case .bank, .unsupported:
+            return .checking
         }
     }
 }
