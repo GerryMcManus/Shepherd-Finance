@@ -12,7 +12,7 @@ enum ShepherdPalette {
     static let accent = adaptive(0xBB3F12, 0xFF925E)
     static let inflow = adaptive(0x177562, 0x6ED1B2)
 
-    private static func adaptive(_ light: Int, _ dark: Int) -> Color {
+    static func adaptive(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let rgb = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
             return NSColor(srgbRed: CGFloat(rgb >> 16) / 255,

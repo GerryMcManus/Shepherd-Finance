@@ -5,6 +5,10 @@ enum FinancialToolName: String, Codable, CaseIterable, Sendable {
     case compareSpending = "compare_spending"
     case oneOffs = "one_offs"
     case typical
+    case goals
+    case scenario = "goal_scenario"
+    case growth = "growth_odds"
+    case afford = "affordability"
 
     var title: String {
         switch self {
@@ -17,6 +21,10 @@ enum FinancialToolName: String, Codable, CaseIterable, Sendable {
         case .typical: "Typical month"
         case .runway: "Emergency runway"
         case .portfolio: "Portfolio"
+        case .goals: "Goals"
+        case .scenario: "Goal projection"
+        case .growth: "Growth odds"
+        case .afford: "Affordability"
         }
     }
 }
@@ -36,6 +44,13 @@ struct FinancialToolRequest: Codable, Equatable, Sendable {
     var measure: Measure = .spending
     var grouping: Grouping = .category
     var order: Order = .recent
+    /// The saved goal to read, and values to try in place of its own. Trying a value never saves it.
+    var goalID: UUID?
+    var goalChanges: GoalChanges?
+    /// Set only from the user’s own words or the Growth odds screen.
+    var growth: GrowthRequest?
+    /// Set only from the user’s own words, a saved goal or the Goals screen.
+    var afford: AffordRequest?
 }
 
 /// The days a figure covers, so a number can't be quoted for another month.
@@ -77,7 +92,7 @@ struct ToolFigure: Codable, Equatable, Sendable {
 
     var display: String {
         switch unit {
-        case .money(let code): ToolFormat.money(value, code)
+        case .money(let code): basis == .modeled ? ToolFormat.modeled(value, code) : ToolFormat.money(value, code)
         case .percent: "\(FinancialRounding.percentageDisplay(value))%"
         case .months: "\(FinancialRounding.runwayMonthsDisplay(value)) months"
         case .ratio: "\(FinancialRounding.round(value, scale: 2, mode: .plain))"
@@ -109,8 +124,17 @@ struct ToolEvidence: Codable, Equatable, Sendable {
     var dataProblem: String?
     /// Shares and differences the app worked out for a reply. The model never calculates its own.
     var derived: [ToolFigure]?
+    /// The read behind this result, so a report can repeat it. Nil in answers saved before reports existed.
+    var request: FinancialToolRequest?
+    /// Set when saved goals were read, so an answer goes out of date when a goal changes.
+    var goalsRevision: Int64?
 
     var allFigures: [ToolFigure] { figures + (derived ?? []) }
+
+    func isCurrent(goalsRevision current: Int64?) -> Bool {
+        guard let goalsRevision, let current else { return true }
+        return goalsRevision == current
+    }
 }
 
 /// Calculations a person would expect in conversation, done here because the model may not do them.
@@ -178,10 +202,27 @@ enum DerivedFigures {
     }
 }
 
+struct ToolSupport: Sendable {
+    struct Position: Sendable {
+        var symbol, name, account: String
+        var value: Decimal?
+        var priced: LedgerDay?
+    }
+
+    var transactions: [ClassifiedTransaction] = []
+    var balances: [AccountBalanceSnapshot] = []
+    var positions: [Position] = []
+    var goal: GoalComparison?
+    var growth: GrowthComparison?
+    var afford: Affordability?
+}
+
 struct ToolResult: Sendable {
     var evidence: ToolEvidence
     var rows: [[String: String]] = []
     var totalRows = 0
+    /// Every record behind the result, typed and not shortened. Reports are built from these.
+    var support = ToolSupport()
     var truncated: Bool { rows.count < totalRows }
 }
 
@@ -197,6 +238,10 @@ struct FinancialToolbox: Sendable {
     var clock: @Sendable () -> Date = { Date() }
     /// Reads only the revision. Without it, the whole snapshot is read again to compare revisions.
     var revision: (@Sendable () async throws -> Int64)?
+    var goalsRevision: (@Sendable () async throws -> Int64)?
+
+    /// Nil when this toolbox can’t tell, which leaves saved answers as they are.
+    func currentGoalsRevision() async throws -> Int64? { try await goalsRevision?() }
 
     func currentRevision() async throws -> Int64 {
         if let revision { return try await revision() }
@@ -204,11 +249,21 @@ struct FinancialToolbox: Sendable {
     }
 
     static let live = FinancialToolbox(load: { try await DatabaseManager.shared.readLedgerSnapshot() },
-                                       revision: { try await DatabaseManager.shared.fetchLedgerRevision() })
+                                       revision: { try await DatabaseManager.shared.fetchLedgerRevision() },
+                                       goalsRevision: { try await DatabaseManager.shared.goalsRevision() })
 }
 
 enum ToolFormat {
     static func money(_ value: Decimal, _ code: String) -> String { value.formatted(.currency(code: code)) }
+    /// Whole amounts drop the cents, because a projection isn’t that exact.
+    static func modeled(_ value: Decimal, _ code: String) -> String {
+        FinancialRounding.round(value, scale: 0, mode: .plain) == value ? value.formatted(.currency(code: code).precision(.fractionLength(0))) : money(value, code)
+    }
+    /// Short axis labels, such as $1.2M.
+    static func compact(_ amount: Double, _ code: String) -> String {
+        let (scale, suffix): (Double, String) = abs(amount) >= 1_000_000_000 ? (1e9, "B") : abs(amount) >= 1_000_000 ? (1e6, "M") : abs(amount) >= 1_000 ? (1e3, "K") : (1, "")
+        return Decimal(amount / scale).formatted(.currency(code: code).precision(.fractionLength(0...1))) + suffix
+    }
     static func count(_ value: Decimal, _ noun: String) -> String { "\(value) \(noun)\(value == 1 ? "" : "s")" }
     static func list(_ names: [String], limit: Int = 4) -> String {
         guard names.count > limit else { return names.formatted(.list(type: .and)) }
@@ -224,8 +279,8 @@ struct FinancialToolRunner {
     let policy: FinancialCalculationPolicy
     let now: Date
 
-    private var snapshot: FinancialLedgerSnapshot { read.snapshot }
-    private var today: LedgerDay { LedgerDay(from: now, in: policy.calendar) }
+    var snapshot: FinancialLedgerSnapshot { read.snapshot }
+    var today: LedgerDay { LedgerDay(from: now, in: policy.calendar) }
 
     func run(_ request: FinancialToolRequest) -> ToolResult {
         switch request.tool {
@@ -238,6 +293,10 @@ struct FinancialToolRunner {
         case .typical: typical(request)
         case .runway: runway(request)
         case .portfolio: portfolio(request)
+        case .goals: goals(request)
+        case .scenario: scenario(request)
+        case .growth: growth(request)
+        case .afford: afford(request)
         }
     }
 
@@ -262,14 +321,14 @@ struct FinancialToolRunner {
         return ToolFormat.list(snapshot.accounts.filter { ids.contains($0.id) }.map(\.name).sorted())
     }
 
-    private func evidence(
+    func evidence(
         _ request: FinancialToolRequest, headline: String, period: String,
         completeness: CoverageCompleteness, calculation: String
     ) -> ToolEvidence {
         ToolEvidence(
             tool: request.tool, headline: headline, period: period, accounts: accountsLabel(request),
             asOf: today.isoString, retrievedAt: now, ledgerRevision: read.revision,
-            completeness: completeness, calculation: calculation
+            completeness: completeness, calculation: calculation, request: request
         )
     }
 
@@ -350,7 +409,7 @@ struct FinancialToolRunner {
              "Balance": balanceFigure(row)?.display ?? "Unavailable",
              "Recorded": row.observationDate?.isoString ?? "No date"]
         }
-        return ToolResult(evidence: output, rows: rows, totalRows: rows.count)
+        return ToolResult(evidence: output, rows: rows, totalRows: rows.count, support: ToolSupport(balances: result.accountSnapshots))
     }
 
     private func netWorthFigures(_ result: RecordedNetWorthResult, code: String) -> [ToolFigure] {
@@ -563,7 +622,11 @@ struct FinancialToolRunner {
             ? TransactionClassifier.classified(snapshot: snapshot, scope: scope, filter: flowFilter(request), policy: policy)
                 .filter { $0.flowKind == .income && $0.transaction.amount >= 0 }
             : breakdown.rows
-        return ToolResult(evidence: output, rows: rows(support), totalRows: support.count)
+        // The dashboard counts pay that was taken back as spending, so a full breakdown has to list it.
+        let reversals = narrowed == nil && request.grouping == .category && request.measure != .income
+            ? TransactionClassifier.classified(snapshot: snapshot, scope: scope, filter: flowFilter(request), policy: policy)
+                .filter { $0.flowKind == .income && $0.transaction.amount < 0 } : []
+        return ToolResult(evidence: output, rows: rows(support), totalRows: support.count, support: ToolSupport(transactions: support + reversals))
     }
 
     static let highest = ["highest", "most", "biggest", "largest", "priciest", "costliest", "peak", "top"]
@@ -636,7 +699,13 @@ struct FinancialToolRunner {
         let support = income ? [] : top.breakdown.rows
         output.rows = rows(support)
         output.totalRows = support.count
+        output.support.transactions = income ? incomeRows(scope, request) : posted.flatMap(\.breakdown.rows)
         return output
+    }
+
+    private func incomeRows(_ scope: LedgerDateScope, _ request: FinancialToolRequest) -> [ClassifiedTransaction] {
+        TransactionClassifier.classified(snapshot: snapshot, scope: scope, filter: flowFilter(request), policy: policy)
+            .filter { $0.flowKind == .income && $0.transaction.amount >= 0 }
     }
 
     private func refundsExceedPurchases(by net: Decimal, code: String, subject: String?, period: String) -> String {
@@ -768,7 +837,8 @@ struct FinancialToolRunner {
             output.notes.append("In \(scopes.baseline.label): " + note)
         }
         let support = measuresIncome ? [] : current.rows + baseline.rows
-        return ToolResult(evidence: output, rows: rows(support), totalRows: support.count)
+        return ToolResult(evidence: output, rows: rows(support), totalRows: support.count, support: ToolSupport(
+            transactions: measuresIncome ? incomeRows(scopes.current, request) + incomeRows(scopes.baseline, request) : support))
     }
 
     private func changes(_ current: SpendingBreakdown, _ baseline: SpendingBreakdown, byMerchant: Bool)
@@ -831,6 +901,7 @@ struct FinancialToolRunner {
         output.evidence.notes = flowNotes(current.flow)
         output.rows = rows(current.rows)
         output.totalRows = current.rows.count
+        output.support.transactions = current.rows + earlier.flatMap(\.breakdown.rows)
         guard earlier.count >= 2 else { return output }
 
         let average = FinancialRounding.round(earlier.reduce(Decimal.zero) { $0 + $1.breakdown.net } / Decimal(earlier.count), scale: 2, mode: .bankers)
@@ -936,6 +1007,7 @@ struct FinancialToolRunner {
         }
         output.rows = rows(found.map(\.row))
         output.totalRows = found.count
+        output.support.transactions = found.map(\.row)
         return output
     }
 
@@ -989,7 +1061,7 @@ struct FinancialToolRunner {
         output.figures = figures.map { var item = $0; if !item.isDetail, item.subjects.count == 1 { item.subjects = [] }; if !item.isDetail { item.span = LedgerDaySpan(scope) }; return item }
         if let message = units.explanation { output.notes.append(message) }
         if scope.isPartial { output.notes.append("This period is still in progress.") }
-        return ToolResult(evidence: output, rows: rows(matches), totalRows: matches.count)
+        return ToolResult(evidence: output, rows: rows(matches), totalRows: matches.count, support: ToolSupport(transactions: matches))
     }
 
     private func rows(_ items: [ClassifiedTransaction]) -> [[String: String]] {
@@ -1127,6 +1199,10 @@ struct FinancialToolRunner {
             ["Holding": position.holding.symbol, "Name": position.holding.name,
              "Value": position.value.map { ToolFormat.money($0, units.singleKnownCode ?? policy.defaultCurrency) } ?? "Unavailable"]
         }
-        return ToolResult(evidence: output, rows: rows, totalRows: positions.count)
+        let names = Dictionary(uniqueKeysWithValues: snapshot.accounts.map { ($0.id, $0.name) })
+        return ToolResult(evidence: output, rows: rows, totalRows: positions.count, support: ToolSupport(positions: positions.map { position in
+            ToolSupport.Position(symbol: position.holding.symbol, name: position.holding.name, account: names[position.holding.accountID] ?? "Unknown",
+                                 value: position.value, priced: position.quoteDate.map { LedgerDay(from: $0, in: policy.calendar) })
+        }))
     }
 }

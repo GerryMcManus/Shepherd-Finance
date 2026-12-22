@@ -42,6 +42,8 @@ struct ReplyCheck {
     /// Doubt about the records is honest. Doubt about why someone spent money is a guess.
     private static let recordDoubt = #"\b(missing|incomplete|wrong|misleading|out of date|outdated|old|filed|refile|refiling|categor\w*|statement|import\w*|label\w*|record\w*|change|differ\w*|want|like|worth|look|check)\b"#
     private static let ledgerClaim = #"\byou(['’]ve| have)? (spent|earned|saved|owe|owed|paid|made|received|overspent)\b|\byour (\w+ ){0,2}(spending|income|balances?|net worth|savings|debts?|portfolio|investments|expenses|finances|cash) (is|are|was|were|has|have|looks?|went|rose|fell|increased|decreased|grew|dropped)\b(?! (not|n't|n’t|something|private|kept|stored|recorded|safe))"#
+    /// Records and projections can’t say what will happen.
+    private static let promise = #"\bguarantee\w*\b|\byou(['’]ll| will|['’]re going to| are going to)( \w+ly)? (reach|hit|meet|achieve|be able to (retire|afford)|retire|run out|have (enough|\$|saved))"#
     private static let ordinary = Set("""
         it that this they these those there here which what who everything nothing both each spending income total surplus difference change average \
         savings purchases purchase refunds refund balance balances month months year years period ones one rest remainder expenses costs cost bills worth cash \
@@ -59,6 +61,7 @@ struct ReplyCheck {
         for name in Set(readNames + knownNames + merchants).map({ $0.lowercased() }).filter({ $0.contains(".") }) { unnamed = unnamed.replacingOccurrences(of: name, with: " ") }
         if AnswerVerifier.matches(unnamed, Self.links) { return "Use plain text with no links, code or markup." }
         if AnswerVerifier.matches(lower, Self.actions) { return "You can’t change anything, so don’t say that you did." }
+        if AnswerVerifier.matches(lower, Self.promise) { return "Don’t say what will happen. Records can’t show the future." }
         // Counting your own points isn't a claim about the ledger.
         let counted = reply.replacingOccurrences(of: #"(?i)\b(two|three|four|five) (\w+ )?(things|reasons|ways|points|options|questions|parts|possibilities)\b"#, with: "some $3", options: .regularExpression)
             .replacingOccurrences(of: #"(?i)\b(the|these|those|both|between) two (months|periods|years)\b"#, with: "$1 $2", options: .regularExpression)

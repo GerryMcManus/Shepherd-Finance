@@ -5,6 +5,7 @@ enum FinanceSection: String, CaseIterable, Identifiable {
     case transactions = "Transactions"
     case portfolio = "Portfolio"
     case analyst = "Analyst"
+    case goals = "Goals"
     case security = "Security"
 
     var id: Self { self }
@@ -15,6 +16,7 @@ enum FinanceSection: String, CaseIterable, Identifiable {
         case .transactions: "arrow.left.arrow.right"
         case .portfolio: "chart.pie"
         case .analyst: "waveform"
+        case .goals: "flag"
         case .security: "lock.shield"
         }
     }
@@ -25,7 +27,10 @@ struct MainView: View {
     @State var selection = FinanceSection.dashboard
     // Keep work in progress when moving between sections.
     @State private var search = ""
-    @State private var analyst = AnalystSession(toolbox: .live, changes: DatabaseManager.shared)
+    @State private var analyst = AnalystSession(toolbox: .live, changes: DatabaseManager.shared, goals: DatabaseManager.shared)
+    @State private var reports = ReportSession()
+    @State private var goals = GoalsSession()
+    @State private var growth = GrowthSession()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -34,8 +39,9 @@ struct MainView: View {
                 switch selection {
                 case .dashboard: DashboardView(selection: $selection, transactionQuery: $search)
                 case .transactions: TransactionsView(query: $search)
-                case .portfolio: PortfolioView()
-                case .analyst: AnalystChatView(session: analyst, ledgerChanged: { await state.refresh() })
+                case .portfolio: PortfolioView(growth: growth)
+                case .analyst: AnalystChatView(session: analyst, ledgerChanged: { await state.refresh() }, reports: reports)
+                case .goals: GoalsView(session: goals)
                 case .security: SecurityView()
                 }
             }

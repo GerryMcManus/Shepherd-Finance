@@ -267,6 +267,21 @@ actor DatabaseManager {
         migrator.registerMigration("v13_reply_wording") { db in
             try db.execute(sql: "ALTER TABLE analyst_turns ADD COLUMN reply_wording TEXT")
         }
+        migrator.registerMigration("v14_reports") { db in
+            try db.execute(sql: """
+                CREATE TABLE reports (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    title TEXT NOT NULL,
+                    as_of TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    ledger_revision INTEGER NOT NULL,
+                    report_json BLOB NOT NULL
+                );
+                CREATE INDEX reports_created ON reports(created_at DESC);
+                """)
+        }
+        migrator.registerMigration("v15_goals", migrate: Self.createGoalTables)
+        migrator.registerMigration("v16_market_history", migrate: Self.createMarketHistoryTable)
         try migrator.migrate(db)
         let ro = try LedgerReader(path: path, key: key)
         writer = db; reader = ro
@@ -420,6 +435,7 @@ extension DatabaseManager {
         return try writer.read { db in
             var result = PortfolioData()
             result.trades = try Self.readInvestmentTrades(db)
+            result.stockHistory = try Self.stockHistory(db)
             for link in try Row.fetchAll(db, sql: "SELECT accountID, brokerageNumber FROM brokerage_account_links") {
                 if let id = UUID(uuidString: link["accountID"]) { result.brokerageNumbers[id] = link["brokerageNumber"] }
             }
@@ -639,6 +655,8 @@ extension DatabaseManager {
         guard let writer else { throw DatabaseError.locked }
         try await writer.write { db in
             let tables = [
+                "reports",
+                "goals",
                 "analyst_turns",
                 "analyst_threads",
                 "change_proposals",
@@ -766,7 +784,8 @@ extension DatabaseManager: ConversationStore {
                     memoryID: (row["memory_id"] as String?).flatMap(UUID.init(uuidString:)),
                     memoryRevision: row["memory_revision"],
                     investigation: (row["investigation_json"] as Data?).flatMap { try? decoder.decode(Investigation.self, from: $0) },
-                    wording: (row["reply_wording"] as String?).flatMap(ReplyWording.init(rawValue:))
+                    wording: (row["reply_wording"] as String?).flatMap(ReplyWording.init(rawValue:)),
+                    goalID: (row["goal_id"] as String?).flatMap(UUID.init(uuidString:))
                 )
             }
         }
@@ -812,9 +831,9 @@ extension DatabaseManager: ConversationStore {
                     id, thread_id, sequence, question, answer, status, model, mode,
                     sql, rows_json, truncated, resolved_scope_json, ledger_revision,
                     elapsed_ms, created_at, updated_at, evidence_json,
-                    proposal_id, memory_id, memory_revision, investigation_json, reply_wording
+                    proposal_id, memory_id, memory_revision, investigation_json, reply_wording, goal_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     question = excluded.question,
                     answer = excluded.answer,
@@ -833,6 +852,7 @@ extension DatabaseManager: ConversationStore {
                     memory_revision = excluded.memory_revision,
                     investigation_json = excluded.investigation_json,
                     reply_wording = excluded.reply_wording,
+                    goal_id = excluded.goal_id,
                     updated_at = excluded.updated_at
                 """, arguments: [
                     turn.id.uuidString,
@@ -856,7 +876,8 @@ extension DatabaseManager: ConversationStore {
                     turn.memoryID?.uuidString,
                     turn.memoryRevision,
                     investigationData,
-                    turn.wording?.rawValue
+                    turn.wording?.rawValue,
+                    turn.goalID?.uuidString
                 ])
 
             try db.execute(sql: """
@@ -1631,6 +1652,7 @@ extension DatabaseManager {
         let candidates = try await fetchTransferCandidates()
         let categories = try await fetchCategories()
         let portfolio = try portfolioData(symbols: Set(holdings.compactMap(\.ticker)))
+        let goals = try await readGoals()
         return FinancialLedgerSnapshot(
             accounts: accounts,
             transactions: transactions,
@@ -1639,7 +1661,9 @@ extension DatabaseManager {
             transferCandidates: candidates,
             holdings: holdings,
             portfolio: portfolio,
-            categories: categories
+            categories: categories,
+            goals: goals.approved,
+            goalsRevision: goals.revision
         )
     }
 }

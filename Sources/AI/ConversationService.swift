@@ -44,6 +44,7 @@ struct ReplyPrompt: Sendable {
         var names: String
         var offersSQL: Bool
         var offersChanges: Bool
+        var goalGuide: String?
     }
 
     var question: String
@@ -126,6 +127,7 @@ struct ReplyPrompt: Sendable {
                     """)
             }
             if tools.offersChanges { forms.append(QuestionRouter.changeGuide) }
+            if evidence.isEmpty, let guide = tools.goalGuide { forms.append(guide) }
             forms.append("Names in this ledger: \(tools.names)")
         }
         sections.append("Return only JSON, in \(forms.count == 1 ? "this form" : "one of these forms"):\n" + forms.joined(separator: "\n"))
@@ -335,7 +337,9 @@ extension SQLAnalystService {
         }
 
         // Earlier findings count only while the ledger and the day are the same.
-        let earlier = (request.context?.recentEvidence ?? []).filter { $0.ledgerRevision == draft.revision && $0.asOf == today }
+        let earlier = (request.context?.recentEvidence ?? []).filter {
+            $0.ledgerRevision == draft.revision && $0.asOf == today && !$0.tool.isProjection && $0.isCurrent(goalsRevision: runner.read.snapshot.goalsRevision)
+        }
         let names = Self.names(router)
         var worded = WordedReply(text: nil, wording: .unavailable)
         var status = TurnStatus.completed
@@ -347,7 +351,9 @@ extension SQLAnalystService {
         }
         func refuse(_ reason: String) { misses += 1; feedback = reason; if misses > 1 { canRead = false } }
 
-        replies: while ![.ledgerChanged, .timedOut].contains(stop) {
+        func isProjection() -> Bool { draft.evidence.contains { $0.tool.isProjection } }
+        // A projection keeps the app’s own wording, so it can’t turn into a promise.
+        replies: while !isProjection(), ![.ledgerChanged, .timedOut].contains(stop) {
             let isEmpty = draft.record.steps.isEmpty
             if misses > 2 {
                 guard !isEmpty else { throw AnalystError.queryFailed }
@@ -363,7 +369,7 @@ extension SQLAnalystService {
             let prompt = ReplyPrompt(
                 question: question, tone: request.tone, evidence: current, steps: draft.record.steps, earlier: isOpen ? [] : earlier, history: isOpen ? "" : request.context?.historyBlock ?? "",
                 tools: offersReads ? .init(readsLeft: toolBudget - used, names: names, offersSQL: request.plan.isEmpty,
-                                           offersChanges: offersChanges && isEmpty && ChangeIntent.asksForChange(question)) : nil)
+                                           offersChanges: offersChanges && isEmpty && ChangeIntent.asksForChange(question), goalGuide: router.goalGuide) : nil)
             let raw: String
             do { raw = try await ask(prompt.text(bytes: promptBytes, voice: voicePreference, memory: memoryBlock, feedback: feedback), deadline: deadline) }
             catch is CancellationError { throw CancellationError() }
@@ -439,6 +445,7 @@ extension SQLAnalystService {
                     guard isEmpty else { refuse("Listing that many transactions isn’t allowed. Name a category or merchant."); continue }
                     return askForReview(question, reason: reason, trigger: .question, runner: runner, scope: request.scope)
                 }
+                guard isEmpty || LedgerArea(next.tool) != .goals else { refuse("That is outside this question. Reply with what you have."); continue }
                 guard !executor.isRepeat(next, in: draft) else { refuse("That was already read. Reply with what you have."); continue }
                 if isEmpty {
                     // The first read decides which part of the ledger this message is about.
@@ -544,7 +551,7 @@ extension SQLAnalystService {
         if steps.count > 1 || draft.record.stop != .finished || request.resuming != nil { output.investigation = draft.record }
         if steps.contains(where: { $0.sql != nil }), steps.count > 1 { output.investigation = draft.record }
         apply(worded, to: &output)
-        if draft.record.stop == .ledgerChanged { output.wording = nil }
+        if draft.record.stop == .ledgerChanged || draft.evidence.contains(where: { $0.tool.isProjection }) { output.wording = nil }
         if let blocked { output.reviewRequest = stepRequest(blocked, question: request.question, covered: covered(draft.record), runner: runner) }
         return output
     }

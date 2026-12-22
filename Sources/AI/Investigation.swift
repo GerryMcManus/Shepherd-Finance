@@ -2,13 +2,14 @@ import Foundation
 
 /// Parts of the ledger. An ordinary question about spending stays in the first one.
 enum LedgerArea: String, Codable, Sendable {
-    case spending, balances, investments
+    case spending, balances, investments, goals
 
     init(_ tool: FinancialToolName) {
         self = switch tool {
         case .spending, .compareSpending, .transactions, .oneOffs, .typical: .spending
         case .overview, .balances, .runway: .balances
-        case .portfolio: .investments
+        case .portfolio, .growth, .afford: .investments
+        case .goals, .scenario: .goals
         }
     }
 
@@ -17,6 +18,7 @@ enum LedgerArea: String, Codable, Sendable {
         case .spending: "spending"
         case .balances: "account balances, debts and emergency runway"
         case .investments: "investments"
+        case .goals: "saved goals"
         }
     }
 }
@@ -332,6 +334,8 @@ struct InvestigationCoordinator: Sendable {
         let title = title(request)
         await progress?(.investigating(title, number, budget))
         let result = runner.run(request)
+        // A projection that was stopped has nothing to report.
+        guard !Task.isCancelled else { return }
         // A list with no filter would otherwise hand over every purchase in the period.
         let isUnfiltered = request.tool == .transactions && request.category == nil && request.merchant == nil
         let kept = Array(result.rows.prefix(min(isUnfiltered && (chosenByModel || !draft.record.isConversation) ? 10 : .max, rowsLeft(draft))))
@@ -386,7 +390,10 @@ struct InvestigationCoordinator: Sendable {
         case .spending where request.grouping == .month: return "Adding up each month"
         case .spending: return name.isEmpty ? (request.measure == .income ? "Adding up income" : "Adding up spending") : "Adding up \(name)"
         case .transactions: return name.isEmpty ? (request.order == .largest ? "Listing the largest purchases" : "Listing recent transactions") : "Listing \(name)"
-        case .overview, .balances, .runway, .portfolio: return "Reading \(request.tool.title.lowercased())"
+        case .scenario: return "Running your goal projection"
+        case .growth: return "Estimating growth odds"
+        case .afford: return "Checking what you could afford"
+        case .overview, .balances, .runway, .portfolio, .goals: return "Reading \(request.tool.title.lowercased())"
         }
     }
 
@@ -404,7 +411,7 @@ struct InvestigationCoordinator: Sendable {
             let scope = runner.resolve(request.period ?? .currentMonthToDate)
             guard let start = scope.startDay, let end = scope.endDay else { return [scope] }
             return [runner.resolve(.custom(start: start.yearMonth.addingMonths(-6).firstDay, end: end))]
-        case .overview, .balances, .runway, .portfolio: return []
+        case .overview, .balances, .runway, .portfolio, .goals, .scenario, .growth, .afford: return []
         }
     }
 
@@ -422,6 +429,10 @@ struct InvestigationCoordinator: Sendable {
         parts += (days(request) ?? []).map { "\($0.startDay?.isoString ?? "")..\($0.endDay?.isoString ?? "")" }
         if request.tool == .spending { parts += [request.measure.rawValue, request.grouping.rawValue] }
         if request.tool == .transactions { parts.append(request.order.rawValue) }
+        if let goal = request.goalID { parts.append(goal.uuidString) }
+        if let changes = request.goalChanges { parts.append("\(changes)") }
+        if let growth = request.growth { parts.append("\(growth)") }
+        if let afford = request.afford { parts.append("\(afford)") }
         return parts.joined(separator: "|")
     }
 
@@ -463,6 +474,8 @@ struct InvestigationCoordinator: Sendable {
                 return .refuse("The previous tool call was invalid. Use a listed tool, listed options and names from this ledger.")
             }
             let area = LedgerArea(request.tool)
+            // A projection can’t explain a change that already happened.
+            guard area != .goals else { return .refuse("Goals can’t explain past spending. Use another tool.") }
             guard area == .spending else {
                 request = FinancialToolRequest(tool: request.tool)
                 if isRepeat(request, in: draft) { return .refuse("That was already read.") }

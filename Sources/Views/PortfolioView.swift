@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct PortfolioView: View {
     @EnvironmentObject var state: AppState
+    let growth: GrowthSession
     @State private var snapshots: [BrokeragePositionsSnapshot] = []
     @State private var existingInstitution: String?
     @State private var selected = ""
@@ -62,7 +63,7 @@ struct PortfolioView: View {
             }
         }
         .onChange(of: scope) { liveSymbols = nil }
-        .onChange(of: state.holdings) { liveSymbols = nil }
+        .onChange(of: state.holdings) { liveSymbols = nil; growth.clear() }
         .task(id: scenePhase == .active ? liveSymbols : nil) {
             guard scenePhase == .active, let symbols = liveSymbols else { return }
             while !Task.isCancelled {
@@ -118,6 +119,8 @@ struct PortfolioView: View {
             PortfolioAllocationView(analysis: analysis)
         case .overlap:
             FundOverlapView(analysis: analysis, data: state.portfolio)
+        case .growth:
+            GrowthView(session: growth, accountIDs: scope.map { [$0] })
         }
     }
 
@@ -190,7 +193,7 @@ struct PortfolioView: View {
 }
 
 private enum PortfolioTab: String, CaseIterable {
-    case holdings = "Holdings", performance = "Performance", allocation = "Allocation", overlap = "Overlap"
+    case holdings = "Holdings", performance = "Performance", allocation = "Allocation", overlap = "Overlap", growth = "Growth odds"
 }
 
 private struct MarketRequest: Identifiable {

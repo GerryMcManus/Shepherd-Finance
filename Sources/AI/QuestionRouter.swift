@@ -107,6 +107,9 @@ struct QuestionRouter {
                 last.baseline = nil
             } else if last.tool == .typical || last.tool == .oneOffs {
                 last.tool = .spending
+            } else if LedgerArea(last.tool) == .goals, category == nil {
+                // “And October?” isn’t about a goal’s projection.
+                return nil
             } else if category != nil, LedgerArea(last.tool) != .spending {
                 // “What about groceries?” after the overview asks for a total the overview doesn't have.
                 last = FinancialToolRequest(tool: .spending, period: last.period)
@@ -139,7 +142,7 @@ struct QuestionRouter {
 
     private func applyPeriods(_ request: inout FinancialToolRequest, scope: ConversationScope, comparing: Bool) {
         switch request.tool {
-        case .balances, .runway, .portfolio:
+        case .balances, .runway, .portfolio, .goals, .scenario, .growth, .afford:
             request.period = nil; request.baseline = nil
         case .overview, .transactions, .spending:
             request.period = scope.period.map(preset); request.baseline = nil
@@ -289,6 +292,16 @@ struct QuestionRouter {
         No tool calculates averages, counts or weekday patterns: write SQL for those, and otherwise only when no tool can answer. If the question needs the user's whole financial picture, return {"review":"short reason"}.
         """
 
+    /// Added only when there are saved goals. The app reads any “what if” values from the question itself.
+    var goalGuide: String? {
+        let names = snapshot.goals.map(\.name).sorted().prefix(20)
+        guard !names.isEmpty, let data = try? JSONEncoder().encode(Array(names)) else { return nil }
+        return """
+            Also: goals: progress on saved goals. goal_scenario: how likely a goal is under the person's saved assumptions; add "goal".
+            Saved goals: \(String(decoding: data, as: UTF8.self))
+            """
+    }
+
     /// Added only when the message asks for a change. The app builds the preview and the user applies it.
     static let changeGuide = """
         If the user asks to change how transactions are filed, return {"propose":"category","category":"Groceries","merchant":"Safeway"}.
@@ -305,10 +318,21 @@ struct QuestionRouter {
             return trimmed.isEmpty ? nil : trimmed
         }
         guard var tool = try text("tool").flatMap(FinancialToolName.init(rawValue:)) else { throw PlanError.invalid }
+        // Its amount and date must come from the question, so the model can’t start one.
+        guard tool != .growth, tool != .afford else { throw PlanError.invalid }
         // The question named two periods, so an answer about one of them would be incomplete.
         if scope.isComparison, scope.period != nil, scope.previousPeriod != nil {
             guard tool == .spending || tool == .compareSpending else { throw PlanError.invalid }
             tool = .compareSpending
+        }
+        if LedgerArea(tool) == .goals {
+            var request = FinancialToolRequest(tool: tool)
+            if let name = try text("goal") {
+                guard let goal = snapshot.goals.first(where: { Self.normalize($0.name) == Self.normalize(name) }) else { throw PlanError.invalid }
+                request.goalID = goal.id
+            } else if snapshot.goals.count == 1 { request.goalID = snapshot.goals[0].id }
+            guard tool == .goals || request.goalID != nil else { throw PlanError.invalid }
+            return request
         }
         var request = FinancialToolRequest(tool: tool)
         if let measure = try text("measure") {

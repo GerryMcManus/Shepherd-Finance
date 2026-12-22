@@ -538,7 +538,8 @@ final class VerifiedToolsPhase08Tests: XCTestCase {
             accountID: fixture.savings.id, effectiveDate: Fixture.day(2026, 12, 15), rawAmount: 4_000, accountKind: .savings,
             currency: "EUR", sourceKind: .manual, provenance: "Test"))
         let runner = FinancialToolRunner(read: LedgerSnapshotRead(snapshot: snapshot, revision: 1), policy: Fixture.policy, now: Fixture.today)
-        for tool in FinancialToolName.allCases where ![.runway, .portfolio, .transactions].contains(tool) {
+        // Goals and growth odds read only their own accounts. Their own tests cover currencies.
+        for tool in FinancialToolName.allCases where ![.runway, .portfolio, .transactions, .goals, .scenario, .growth, .afford].contains(tool) {
             let evidence = runner.run(FinancialToolRequest(tool: tool, period: .previousMonth)).evidence
             XCTAssertEqual(evidence.completeness, .mixedCurrencies, "\(tool)")
             XCTAssertFalse(evidence.figures.contains { !$0.isDetail }, "\(tool)")

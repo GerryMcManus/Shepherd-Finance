@@ -178,6 +178,8 @@ extension DatabaseManager {
         try db.execute(sql: "DELETE FROM memories WHERE thread_id = ? AND status = 'suggested'", arguments: StatementArguments(id))
         try db.execute(sql: "UPDATE change_proposals SET thread_id = NULL WHERE thread_id = ?", arguments: StatementArguments(id))
         try db.execute(sql: "UPDATE memories SET thread_id = NULL, source = 'Deleted chat' WHERE thread_id = ?", arguments: StatementArguments(id))
+        try db.execute(sql: "DELETE FROM goals WHERE thread_id = ? AND (status <> 'approved' OR replaces IS NOT NULL)", arguments: StatementArguments(id))
+        try db.execute(sql: "UPDATE goals SET thread_id = NULL, source = 'Deleted chat' WHERE thread_id = ?", arguments: StatementArguments(id))
     }
 }
 

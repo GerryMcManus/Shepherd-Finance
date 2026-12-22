@@ -268,6 +268,36 @@ Do not present forecasts as promises or infer missing material assumptions silen
 Use fictional fixtures, temporary databases and offline tests. Protect secrets and user data. Follow the spec’s completion standard. Run focused tests and swift test --build-system native, and build the Mac app for UI or target changes. Fix regressions you introduce. Update Documentation/STATUS.md with evidence, decisions, gaps and the next eligible prompt. Report the files changed, verification results, untested items and a short manual check. Stop at this phase.
 ```
 
+## Phase 12B
+
+### Growth odds from market history
+
+```text
+Implement Shepherd Finance phase 12B only — Growth odds from market history. Work in this repository and deliver working code, tests and documentation.
+
+Read Documentation/STATUS.md, Documentation/SPEC.md, phase 12B in Documentation/ROADMAP.md and the relevant README sections. Inspect git status and live code first. Check prerequisites (12). If a dependency is incomplete, identify the precise gap and do only independent in-scope work. Resume partial work and preserve unrelated changes. Keep the current Mac app, storage identity and prior workflows intact.
+
+Goal — See the odds of your investments growing by an amount, based on market history.
+
+Add a Growth odds view for the investments in one account or all of them. The user picks an amount to grow by (or a target value), a date and optional monthly contributions. Contributions are shown separately and never counted as growth. Estimate from the current holdings and the cached daily adjusted prices, so return and volatility don’t have to be typed. Show where every estimate came from, its date range and coverage, and let the user override it. Phase 12 goals can use these estimates when the user chooses to. Their saved assumptions never change on their own.
+
+Use a seeded block bootstrap of real monthly returns as the default. Draw the same months for every asset, so holdings that fall together still do. Offer the existing Monte Carlo as a second method and show when the two disagree. Add stress tests for a 2008-style fall, a 1970s-style inflation and a lost decade. Label them as damage estimates without odds.
+
+Ten years of prices is too short to trust alone. Map holdings to broad asset classes with long-run return histories, use a holding’s own prices for how it moves, and pull its average return toward its asset class. Show the odds as a range that reflects short history as well as the trials. Report the share of the portfolio with no usable history, and refuse a result when too much is missing. Never fill a gap with a guess.
+
+Bundle dated, versioned public data for long-run asset class returns and US inflation. Record the source, license and retrieval date. Confirm that the license allows redistribution before adding any data. If no suitable source does, let the user import a file and say what is missing.
+
+Compare the current mix with a more conservative one, a more aggressive one and the saved target mix. For each, show the odds, the range, a poor outcome, the worst fall and the chance of ending with less than was put in. Show which compared mix reaches the user’s chosen odds with the smallest falls, or say that none does. Present this as a comparison and never as an instruction to buy, sell or switch.
+
+Add a typed growth tool for chat and reports that uses the app’s own wording, as Phase 12 projections do. Run off the main thread and support Stop.
+
+Acceptance — With fictional holdings and price histories, test a growth target with and without contributions, seed reproducibility, a constant-return history against a hand calculation, assets that fall together, short and missing histories, cash, unsupported and mixed-currency holdings, stale prices, invalid inputs, overrides, real versus nominal amounts, stress tests, mixes totaling 100%, “no mix reaches these odds” and cancellation. Test the method on past data it hasn’t seen and report how often outcomes fell inside its ranges, including where it does badly. Confirm that no run changes holdings, balances or saved goals, and that a projection sends no network request.
+
+No personalized advice, trade instructions, automatic rebalancing or trading. No promises, and no odds without their data range and coverage. Do not add a live provider or change the existing refresh previews. Only public ticker symbols may leave the app, and only through the existing refresh. Keep mobile and paired-Mac development deferred.
+
+Use fictional fixtures, temporary databases and offline tests. Protect secrets and user data. Follow the spec’s completion standard. Run focused tests and swift test --build-system native, and build the Mac app for UI or target changes. Fix regressions you introduce. Update Documentation/STATUS.md with evidence, decisions, gaps and the next eligible prompt. Report the files changed, verification results, untested items and a short manual check. Stop at this phase.
+```
+
 ## Phase 13
 
 ### Transaction intelligence and reviews

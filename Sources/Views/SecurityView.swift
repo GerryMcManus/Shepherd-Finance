@@ -60,7 +60,7 @@ struct SecurityView: View {
                             .background(Color.red.opacity(0.1), in: Circle())
                         Text("Reset ledger data").font(.title2.weight(.semibold))
                     }
-                    Text("Clear all accounts, transactions, pending items, holdings, reconciliation records, saved Analyst conversations, memories and change history so you can start over with fresh test imports. Your database encryption key and Gmail connection stay intact.")
+                    Text("Clear all accounts, transactions, pending items, holdings, reconciliation records, saved Analyst conversations, reports, goals, memories and change history so you can start over with fresh test imports. Your database encryption key and Gmail connection stay intact.")
                         .foregroundStyle(ShepherdPalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Button(role: .destructive) {
@@ -87,7 +87,7 @@ struct SecurityView: View {
                 }
             }
         } message: {
-            Text("This removes all accounts, transactions, holdings, balance observations, transfer reviews, import history, saved Analyst threads, memories and change history from your encrypted database. This cannot be undone.")
+            Text("This removes all accounts, transactions, holdings, balance observations, transfer reviews, import history, saved Analyst threads, saved reports, goals, memories and change history from your encrypted database. This cannot be undone.")
         }
     }
     @MainActor private func exportBackup() async {

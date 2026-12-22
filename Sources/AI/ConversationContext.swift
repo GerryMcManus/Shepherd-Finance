@@ -91,9 +91,12 @@ struct ConversationTurn: Identifiable, Equatable, Codable, Sendable {
     /// The steps behind an answer that took several reads.
     var investigation: Investigation?
     var wording: ReplyWording?
+    /// A goal, or a change to one, suggested in this turn.
+    var goalID: UUID?
 
-    func isStale(currentRevision: Int64) -> Bool {
-        status == .completed && !(sql.isEmpty && evidence.isEmpty) && ledgerRevision < currentRevision
+    func isStale(currentRevision: Int64, goalsRevision: Int64? = nil) -> Bool {
+        guard status == .completed, !(sql.isEmpty && evidence.isEmpty) else { return false }
+        return ledgerRevision < currentRevision || evidence.contains { !$0.isCurrent(goalsRevision: goalsRevision) }
     }
 }
 

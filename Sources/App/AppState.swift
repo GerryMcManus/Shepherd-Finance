@@ -229,7 +229,7 @@ final class AppState: ObservableObject {
             categories = []
             marketStatus = nil
             needsCategory = []
-            notice = "All accounts, transactions, holdings, reconciliation records, saved conversations, memories and change history have been cleared."
+            notice = "All accounts, transactions, holdings, reconciliation records, saved conversations, reports, goals, memories and change history have been cleared."
         } catch {
             errorMessage = error.localizedDescription
         }

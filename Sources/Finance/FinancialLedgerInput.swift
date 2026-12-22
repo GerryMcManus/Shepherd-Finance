@@ -127,6 +127,9 @@ struct FinancialLedgerSnapshot: Sendable {
     var transactionOverrides: [UUID: TransactionFlowKind]
     var accountCoverage: [UUID: AccountCoverageExpectation]
     var matchedPendingIDs: Set<UUID>
+    /// Goals the user approved, and a number that moves whenever one of them changes.
+    var goals: [FinancialGoal]
+    var goalsRevision: Int64
 
     init(
         accounts: [Account] = [],
@@ -144,7 +147,9 @@ struct FinancialLedgerSnapshot: Sendable {
         accountStatusHistories: [UUID: AccountStatusHistory] = [:],
         transactionOverrides: [UUID: TransactionFlowKind] = [:],
         accountCoverage: [UUID: AccountCoverageExpectation] = [:],
-        matchedPendingIDs: Set<UUID> = []
+        matchedPendingIDs: Set<UUID> = [],
+        goals: [FinancialGoal] = [],
+        goalsRevision: Int64 = 1
     ) {
         self.accounts = accounts
         self.transactions = transactions
@@ -162,6 +167,8 @@ struct FinancialLedgerSnapshot: Sendable {
         self.transactionOverrides = transactionOverrides
         self.accountCoverage = accountCoverage
         self.matchedPendingIDs = matchedPendingIDs
+        self.goals = goals
+        self.goalsRevision = goalsRevision
     }
 
     func isAccountActive(_ account: Account, on day: LedgerDay) -> Bool {

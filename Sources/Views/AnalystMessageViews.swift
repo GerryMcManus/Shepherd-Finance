@@ -40,6 +40,8 @@ struct AnswerView<Review: View>: View {
     /// Offered when an investigation ended early and can pick up where it stopped.
     var continueReading: (() -> Void)?
     var investigationError: String?
+    /// Opens the full report. Nil when the answer has nothing calculated to report.
+    var openReport: (() -> Void)?
     @ViewBuilder var review: Review
     @State private var showsDetails = false
 
@@ -72,7 +74,7 @@ struct AnswerView<Review: View>: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if turn.status == .completed {
-                if let chart = AnswerChart(turn: turn) { AnswerChartView(chart: chart) }
+                chart
                 caveats
                 if let investigation = turn.investigation { progressNotice(investigation) }
                 review
@@ -83,6 +85,18 @@ struct AnswerView<Review: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// A line is drawn here when the question asked for one. Every other chart is in the report.
+    @ViewBuilder private var chart: some View {
+        if let line = AnswerChart.line(for: turn) {
+            ReportChartView(data: line).shepherdPanel(padding: 16)
+        } else if let chart = AnswerChart(turn: turn) {
+            AnswerChartView(chart: chart)
+            if ChartPhrase.parse(turn.question)?.kind == .line {
+                Text("A line chart needs at least two months, so this shows bars.").font(.caption).foregroundStyle(ShepherdPalette.secondary)
+            }
+        }
     }
 
     private var hasDetails: Bool {
@@ -181,6 +195,12 @@ struct AnswerView<Review: View>: View {
                 }
                 .help(showsDetails ? "Hide details" : "Show how this was calculated and the data behind it")
                 .accessibilityValue(showsDetails ? "Expanded" : "Collapsed")
+            }
+            if turn.status == .completed, let openReport {
+                Button("Report", systemImage: "chart.bar.doc.horizontal", action: openReport)
+                    .fontWeight(.medium)
+                    .disabled(isStale)
+                    .help(isStale ? "Retry this answer first, because it’s out of date" : "Open charts and tables you can explore, save or export")
             }
             Text(caption).lineLimit(1).truncationMode(.middle)
         }

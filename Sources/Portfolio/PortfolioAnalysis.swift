@@ -6,6 +6,8 @@ struct PortfolioData: Sendable {
     var trades: [InvestmentTrade] = []
     var brokerageNumbers: [UUID: String] = [:]
     var preferences = AllocationPreferences()
+    /// Long-run stock returns from a file the user imported.
+    var stockHistory: StockHistory?
 }
 
 struct PortfolioRecord: Sendable {

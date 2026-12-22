@@ -17,6 +17,11 @@ final class AnalystSession {
     private let toolbox: FinancialToolbox?
     private let reviewGate: ReviewGate
     private let changes: (any ChangeStore)?
+    private let goalStore: (any GoalStore)?
+    private(set) var currentGoalsRevision: Int64?
+    /// Goals suggested in this thread, as they are saved now, and what the form needs to show accounts.
+    private(set) var suggestedGoals: [UUID: FinancialGoal] = [:]
+    private(set) var goalAccounts: [Account] = []
     /// Previews and suggestions shown in this thread, as they are saved now.
     private(set) var proposals: [UUID: ChangeProposal] = [:]
     private(set) var memories: [ApprovedMemory] = []
@@ -80,8 +85,10 @@ final class AnalystSession {
         toolbox: FinancialToolbox? = nil,
         executeReview: @escaping SQLAnalystService.Execute = SQLAnalystService.readLedgerForReview,
         executeInvestigation: @escaping InvestigationCoordinator.Query = SQLAnalystService.readLedgerForInvestigation,
-        changes: (any ChangeStore)? = nil
+        changes: (any ChangeStore)? = nil,
+        goals: (any GoalStore)? = nil
     ) {
+        goalStore = goals
         self.changes = changes
         self.toolbox = toolbox
         self.executeReview = executeReview
@@ -196,10 +203,11 @@ final class AnalystSession {
         if let revision = try? await store.fetchLedgerRevision() {
             currentLedgerRevision = revision
         }
+        if let toolbox, let revision = try? await toolbox.currentGoalsRevision() { currentGoalsRevision = revision }
     }
 
     func isTurnStale(_ turn: ConversationTurn) -> Bool {
-        turn.isStale(currentRevision: currentLedgerRevision) || usesChangedMemory(turn)
+        turn.isStale(currentRevision: currentLedgerRevision, goalsRevision: currentGoalsRevision) || usesChangedMemory(turn)
     }
 
     func usesChangedMemory(_ turn: ConversationTurn) -> Bool {
@@ -210,6 +218,7 @@ final class AnalystSession {
 
     /// Reads what was decided, here or in Security, for the cards in this thread.
     func loadChanges() async {
+        await loadGoals()
         guard let changes else { return }
         if let revision = try? await changes.memoryContext().revision { currentMemoryRevision = revision }
         memories = (try? await changes.fetchMemories()) ?? []
@@ -217,6 +226,35 @@ final class AnalystSession {
         let found = ids.isEmpty ? [] : (try? await changes.fetchProposals(ids: ids)) ?? []
         proposals = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
+
+    private func loadGoals() async {
+        let ids = Set(turns.compactMap(\.goalID))
+        guard let goalStore, !ids.isEmpty else { suggestedGoals = [:]; return }
+        suggestedGoals = Dictionary(((try? await goalStore.fetchGoals(ids: ids)) ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if let read = try? await toolbox?.load() { goalAccounts = read.snapshot.accounts }
+    }
+
+    /// Runs one decision the user just made about a goal. Only buttons on its card call this.
+    private func decideGoal(_ id: UUID, _ action: (any GoalStore) async throws -> Void) async {
+        guard let goalStore, !deciding else { return }
+        deciding = true
+        defer { deciding = false }
+        changeErrors[id] = nil
+        do { try await action(goalStore) } catch { changeErrors[id] = error.localizedDescription }
+        await refreshLedgerRevision()
+        await loadGoals()
+    }
+
+    func saveGoal(_ goal: FinancialGoal) async {
+        guard let toolbox else { return }
+        await decideGoal(goal.id) { store in
+            let read = try await toolbox.load(), now = toolbox.clock(), today = LedgerDay(from: now, in: toolbox.policy.calendar)
+            let problems = goal.problems(today: today)
+            guard problems.isEmpty else { throw GoalError.invalid(problems) }
+            _ = try await store.saveGoal(goal, standing: GoalStanding.read(goal, snapshot: read.snapshot, now: now, policy: toolbox.policy), today: today)
+        }
+    }
+    func declineGoal(_ id: UUID) async { await decideGoal(id) { try await $0.declineGoal(id) } }
 
     func replacedRule(for proposal: ChangeProposal) -> ApprovedMemory? {
         guard case .category(let category?) = proposal.change, let merchant = proposal.selection?.merchant else { return nil }
@@ -661,7 +699,7 @@ final class AnalystSession {
         )
 
         let service = SQLAnalystService(provider: provider, model: turnModel, settings: requestSettings, mode: turnMode,
-                                        toolbox: toolbox, memory: memory, offersChanges: changes != nil, briefAnswers: briefAnswers,
+                                        toolbox: toolbox, memory: memory, offersChanges: changes != nil, offersGoals: goalStore != nil, briefAnswers: briefAnswers,
                                         execute: execute, executeReview: executeReview, executeInvestigation: executeInvestigation)
 
         do {
@@ -674,16 +712,20 @@ final class AnalystSession {
                   activeThreadID == targetThread.id else { return }
 
             // Save the preview first, so a card never appears without a record behind it.
-            var preview = output.proposal, suggestion = output.memory
+            var preview = output.proposal, suggestion = output.memory, goal = output.goal
+            goal?.threadID = targetThread.id
             preview?.threadID = targetThread.id
             suggestion?.threadID = targetThread.id
             if let preview { try await changes?.saveProposal(preview) }
             if let suggestion { try await changes?.saveSuggestedMemory(suggestion) }
+            if let goal { try await goalStore?.saveSuggestedGoal(goal) }
+            if let retryTurnID, let old = turns.first(where: { $0.id == retryTurnID })?.goalID { try? await goalStore?.discardSuggestedGoal(old) }
             if let retryTurnID, let old = turns.first(where: { $0.id == retryTurnID }), old.proposalID != nil || old.memoryID != nil {
                 try? await changes?.discardPending(proposal: old.proposalID, memory: old.memoryID)
             }
             guard activeRequest == request, !Task.isCancelled else {
                 try? await changes?.discardPending(proposal: preview?.id, memory: suggestion?.id)
+                if let goal { try? await goalStore?.discardSuggestedGoal(goal.id) }
                 return
             }
             let memoryRevision = output.usedMemory ? memory.revision : nil
@@ -708,6 +750,7 @@ final class AnalystSession {
                 edited.evidence = output.evidence
                 edited.proposalID = preview?.id
                 edited.memoryID = suggestion?.id
+                edited.goalID = goal?.id
                 edited.memoryRevision = memoryRevision
                 edited.investigation = output.investigation
                 edited.wording = output.wording
@@ -739,7 +782,8 @@ final class AnalystSession {
                     memoryID: suggestion?.id,
                     memoryRevision: memoryRevision,
                     investigation: output.investigation,
-                    wording: output.wording
+                    wording: output.wording,
+                    goalID: goal?.id
                 )
                 turns.append(freshTurn)
                 updatedTurn = freshTurn
@@ -964,6 +1008,7 @@ struct AnalystChatView: View {
     @Bindable var session: AnalystSession
     /// Called after a card changes the ledger, so the other screens show it.
     var ledgerChanged: () async -> Void = {}
+    var reports: ReportSession?
     @State private var deletingThread: (thread: ConversationThread, memories: [ApprovedMemory])?
     @FocusState private var typing: Bool
     @State private var renamingThread: ConversationThread?
@@ -1034,6 +1079,9 @@ struct AnalystChatView: View {
             Button("Delete chat, keep memories", role: .destructive) { Task { await session.deleteThread(item.thread.id) } }
         } message: { item in
             Text("These saved memories came from it: \(item.memories.map { "“\($0.summary)”" }.joined(separator: ", "))")
+        }
+        .sheet(isPresented: Binding(get: { reports?.isShowing ?? false }, set: { if !$0 { reports?.close() } })) {
+            if let reports { ReportsSheet(session: reports) }
         }
         .task {
             typing = true
@@ -1146,7 +1194,8 @@ struct AnalystChatView: View {
                     retry: { session.beginRetryTurn(turn.id) },
                     memoryChanged: session.usesChangedMemory(turn),
                     continueReading: session.canContinue(turn) ? { session.beginContinuing(turn.id) } : nil,
-                    investigationError: session.investigationErrors[turn.id]
+                    investigationError: session.investigationErrors[turn.id],
+                    openReport: reports.flatMap { reports in ReportBuilder.canReport(turn) ? { Task { await reports.open(turn) } } : nil }
                 ) {
                     if turn.status == .proposal { changeCard(turn) }
                     else if turn.status == .reviewRequired || session.pendingReview?.turnID == turn.id { reviewRequest(turn) }
@@ -1200,6 +1249,11 @@ struct AnalystChatView: View {
                 save: { draft, choice in decide { await session.saveMemory(draft, conflict: choice) } },
                 decline: { decide { await session.declineMemory(id) } }
             )
+        } else if let id = turn.goalID, let goal = session.suggestedGoals[id] {
+            GoalSuggestionView(goal: goal, accounts: session.goalAccounts, error: session.changeErrors[id], busy: session.deciding,
+                               save: { draft in decide { await session.saveGoal(draft) } }, decline: { decide { await session.declineGoal(id) } })
+        } else if turn.goalID != nil {
+            Text("This goal wasn’t saved, or it was deleted.").foregroundStyle(ShepherdPalette.secondary)
         } else {
             Text(turn.memoryID == nil ? "This preview is no longer available. Choose Retry to make a new one." : "This wasn’t saved, or it was deleted.")
                 .foregroundStyle(ShepherdPalette.secondary)
@@ -1237,6 +1291,11 @@ struct AnalystChatView: View {
                 .help("Rename conversation")
             }
             Spacer()
+            if let reports {
+                Button("Reports", systemImage: "doc.text") { Task { await reports.showSaved() } }
+                    .labelStyle(.titleAndIcon)
+                    .help("Open saved reports")
+            }
             Button("New chat", systemImage: "square.and.pencil") { startNewChat() }
                 .labelStyle(.titleAndIcon)
                 .disabled(session.working)

@@ -24,6 +24,13 @@ struct AnswerChart: Equatable {
         self.init(evidence: evidence, byMonth: turn.scope?.lastTool?.grouping == .month)
     }
 
+    /// Months as a line, when the question asked for one and the figures allow it.
+    static func line(for turn: ConversationTurn) -> ChartData? {
+        guard ChartPhrase.parse(turn.question)?.kind == .line, turn.status == .completed, turn.evidence.count == 1, let evidence = turn.evidence.first,
+              evidence.dataProblem == nil, let table = ReportBuilder.months(evidence) else { return nil }
+        return try? ChartData(ChartSpec(kind: .line, table: table.id, x: "month", y: ["net"]), tables: [table])
+    }
+
     init?(evidence: ToolEvidence, byMonth: Bool = false) {
         var figures = evidence.figures.filter(\.isDetail)
         switch evidence.tool {
@@ -44,7 +51,10 @@ struct AnswerChart: Equatable {
         case .compareSpending:
             title = "Compared"
             figures = Array(evidence.figures.filter { !$0.isDetail && !$0.isChange }.prefix(2))
-        case .overview, .transactions, .oneOffs:
+        case .goals:
+            title = "Saved so far"
+            figures = figures.filter { $0.label.hasSuffix(", so far") }.map { var copy = $0; copy.label = String($0.label.dropLast(8)); return copy }
+        case .overview, .transactions, .oneOffs, .scenario, .growth, .afford:
             return nil
         }
         // Bars need one shared currency and a zero baseline.

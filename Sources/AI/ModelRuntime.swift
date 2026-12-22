@@ -103,6 +103,7 @@ enum AnalystProgress: Equatable, Sendable {
     case readingLedger
     case summarizing
     case calculating
+    case projecting
     case reviewing(Int, Int)
     /// The app's own result, ready before the model's optional comment has been checked.
     case calculated(String)
@@ -120,6 +121,7 @@ enum AnalystProgress: Equatable, Sendable {
         case .readingLedger: "Reading the ledger"
         case .summarizing: "Checking the wording against the results"
         case .calculating, .calculated, .investigated: "Calculating from your ledger"
+        case .projecting: "Running your projection"
         case .choosingStep: "Deciding what to check next"
         case .writing: "Writing a reply"
         case .rewording: "Correcting the wording"

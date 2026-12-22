@@ -24,6 +24,7 @@ struct AnalystTurnOutput: Sendable {
     /// Previews to show the user. Neither has been applied or approved.
     var proposal: ChangeProposal?
     var memory: ApprovedMemory?
+    var goal: FinancialGoal?
     var usedMemory = false
     var investigation: Investigation?
     var wording: ReplyWording?
@@ -68,12 +69,14 @@ actor SQLAnalystService {
     let memoryBlock: String
     /// Without somewhere to record a decision, requests for changes are treated as ordinary questions.
     let offersChanges: Bool
+    /// Whether a suggested goal has somewhere to be saved.
+    let offersGoals: Bool
     /// The model words every reply from what the app read. Off when the user chooses Brief answers.
     let conversational: Bool
 
     init(provider: any LocalModelProvider = QwenClient(), model: String = QwenClient.defaultModel,
          settings: ModelRuntimeSettings = .standard, mode: AnalystMode = .balanced, toolbox: FinancialToolbox? = nil,
-         memory: MemoryContext = MemoryContext(), offersChanges: Bool = false, briefAnswers: Bool = false,
+         memory: MemoryContext = MemoryContext(), offersChanges: Bool = false, offersGoals: Bool = false, briefAnswers: Bool = false,
          execute: @escaping Execute = SQLAnalystService.readLedger,
          executeReview: @escaping Execute = SQLAnalystService.readLedgerForReview,
          executeInvestigation: @escaping InvestigationCoordinator.Query = SQLAnalystService.readLedgerForInvestigation) {
@@ -82,7 +85,7 @@ actor SQLAnalystService {
                   toolBudget: settings.readLimit ?? mode.defaultToolBudget, timeLimit: settings.timeoutSeconds,
                   promptBytes: min(8_000, max(1_000, settings.contextTokens * 3 / 2)),
                   addsObservation: mode != .fast, voicePreference: settings.voicePreference,
-                  memoryBlock: memory.promptBlock(limit: min(1_200, settings.contextTokens / 3)), offersChanges: offersChanges,
+                  memoryBlock: memory.promptBlock(limit: min(1_200, settings.contextTokens / 3)), offersChanges: offersChanges, offersGoals: offersGoals,
                   conversational: !briefAnswers && toolbox != nil)
     }
 
@@ -91,12 +94,13 @@ actor SQLAnalystService {
          executeInvestigation: @escaping InvestigationCoordinator.Query = SQLAnalystService.readLedgerForInvestigation, toolbox: FinancialToolbox? = nil,
          toolBudget: Int = AnalystMode.balanced.defaultToolBudget, timeLimit: TimeInterval = ModelRuntimeSettings.standard.timeoutSeconds,
          promptBytes: Int = 8_000, addsObservation: Bool = true, voicePreference: String = "",
-         memoryBlock: String = "", offersChanges: Bool = false, conversational: Bool = false) {
+         memoryBlock: String = "", offersChanges: Bool = false, offersGoals: Bool = false, conversational: Bool = false) {
         self.generate = generate; self.execute = execute; self.executeReview = executeReview
         self.executeInvestigation = executeInvestigation; self.timeLimit = timeLimit; self.promptBytes = promptBytes
         self.toolbox = toolbox; self.toolBudget = toolBudget
         self.addsObservation = addsObservation; self.voicePreference = voicePreference
         self.memoryBlock = memoryBlock; self.offersChanges = offersChanges
+        self.offersGoals = offersGoals
         self.conversational = conversational
     }
 
@@ -112,6 +116,15 @@ actor SQLAnalystService {
             if let clarification = context?.clarificationPrompt { return clarify(clarification, scope: context?.scope) }
             return try await plan(question: question, context: context, router: nil, runner: nil, authorization: nil, progress: progress)
         }
+
+        if case .ordinary = access, resuming == nil,
+           let output = try await answerAboutAffording(question, context: context, toolbox: toolbox, progress: progress) { return output }
+
+        if case .ordinary = access, resuming == nil,
+           let output = try await answerAboutGrowth(question, context: context, toolbox: toolbox, progress: progress) { return output }
+
+        if case .ordinary = access, resuming == nil,
+           let output = try await answerAboutGoals(question, context: context, toolbox: toolbox, progress: progress) { return output }
 
         if case .ordinary = access, resuming == nil, offersChanges, let intent = ChangeIntent.parse(question),
            let output = try await prepare(intent, question: question, scope: context?.priorScope ?? ConversationScope(), toolbox: toolbox, progress: progress) { return output }
@@ -177,7 +190,8 @@ actor SQLAnalystService {
             case .unclear(let text)?: return try await askBack(text, question: question, context: context, progress: progress)
             case nil: break
             }
-            if let request = router.route(stated, scope: scope) {
+            // “Show my spending by month as a line chart” asks for the same read as without the chart.
+            if let request = router.route(stated, scope: scope) ?? ChartPhrase.parse(stated).flatMap({ router.route($0.question, scope: scope) }) {
                 if let reason = ReviewPolicy.reason(for: request, scope: runner.resolve(request.period ?? .trailing30Days)) {
                     return askForReview(question, reason: reason, trigger: .question, runner: runner, scope: scope)
                 }
@@ -265,6 +279,75 @@ actor SQLAnalystService {
         AnalystTurnOutput(answer: text, status: .clarification, resolvedScope: scope)
     }
 
+    // MARK: Growth odds
+
+    /// Nil when the message isn’t about investments growing, so it is answered like any other.
+    private func answerAboutAffording(_ question: String, context: ConversationPromptContext?, toolbox: FinancialToolbox, progress: Progress?) async throws -> AnalystTurnOutput? {
+        let prior = context?.priorScope ?? ConversationScope()
+        guard AffordIntent.mayApply(question, scope: prior) else { return nil }
+        let read = try await toolbox.load()
+        try Task.checkCancellation()
+        let now = toolbox.clock()
+        switch AffordIntent.parse(question, snapshot: read.snapshot, scope: prior, today: LedgerDay(from: now, in: toolbox.policy.calendar)) {
+        case nil: return nil
+        case .clarify(let text): return clarify(text, scope: prior)
+        case .read(let request):
+            await progress?(.projecting)
+            let output = await compose(question: question, request: request, runner: FinancialToolRunner(read: read, policy: toolbox.policy, now: now), scope: ConversationScope(), progress: progress)
+            try Task.checkCancellation()
+            return output
+        }
+    }
+
+    private func answerAboutGrowth(_ question: String, context: ConversationPromptContext?, toolbox: FinancialToolbox, progress: Progress?) async throws -> AnalystTurnOutput? {
+        let prior = context?.priorScope ?? ConversationScope()
+        guard GrowthIntent.mayApply(question, scope: prior) else { return nil }
+        let read = try await toolbox.load()
+        try Task.checkCancellation()
+        let now = toolbox.clock()
+        switch GrowthIntent.parse(question, snapshot: read.snapshot, scope: prior, today: LedgerDay(from: now, in: toolbox.policy.calendar)) {
+        case nil: return nil
+        case .clarify(let text): return clarify(text, scope: prior)
+        case .read(let request):
+            await progress?(.projecting)
+            let output = await compose(question: question, request: request, runner: FinancialToolRunner(read: read, policy: toolbox.policy, now: now), scope: ConversationScope(), progress: progress)
+            try Task.checkCancellation()
+            return output
+        }
+    }
+
+    // MARK: Goals
+
+    /// Nil when the message isn’t about a goal, so it is answered like any other.
+    private func answerAboutGoals(_ question: String, context: ConversationPromptContext?, toolbox: FinancialToolbox, progress: Progress?) async throws -> AnalystTurnOutput? {
+        let prior = context?.priorScope ?? ConversationScope()
+        guard GoalIntent.mayApply(question, scope: prior) else { return nil }
+        let read = try await toolbox.load()
+        try Task.checkCancellation()
+        let now = toolbox.clock()
+        guard let intent = GoalIntent.parse(question, goals: read.snapshot.goals, scope: prior, today: LedgerDay(from: now, in: toolbox.policy.calendar),
+                                            currency: toolbox.policy.defaultCurrency) else { return nil }
+        switch intent {
+        case .clarify(let text): return clarify(text, scope: prior)
+        case .suggest(let goal):
+            guard offersGoals else { return nil }
+            return AnalystTurnOutput(answer: goal.replaces == nil ? "I filled in what you told me. Add the rest, then choose Save. Nothing is saved until you do."
+                                        : "This would change your goal. Nothing changes until you choose Save.",
+                                     status: .proposal, resolvedScope: prior, goal: goal)
+        case .read(let request):
+            // Dates in a goal question are the goal’s, so none carry into the ledger filters.
+            let runner = FinancialToolRunner(read: read, policy: toolbox.policy, now: now)
+            if conversational, request.tool == .goals {
+                return try await converse(ConversationAsk(question: question, context: context, scope: ConversationScope(), plan: [request], allowsReads: false),
+                                          router: QuestionRouter(snapshot: read.snapshot, policy: toolbox.policy, now: now), runner: runner, toolbox: toolbox, progress: progress)
+            }
+            await progress?(request.tool == .scenario ? .projecting : .calculating)
+            let output = await compose(question: question, request: request, runner: runner, scope: ConversationScope(), progress: progress)
+            try Task.checkCancellation()
+            return output
+        }
+    }
+
     // MARK: Changes and memories
 
     /// Builds a preview from the user's own words, without the model. Nil means this is an ordinary question after all.
@@ -330,13 +413,15 @@ actor SQLAnalystService {
     private func compose(question: String, request: FinancialToolRequest, runner: FinancialToolRunner,
                          scope: ConversationScope, progress: Progress?) async -> AnalystTurnOutput {
         let result = runner.run(request)
+        guard !Task.isCancelled else { return AnalystTurnOutput(answer: result.evidence.headline, status: .completed) }
         var scope = scope
         scope.lastTool = request
         if request.category != nil { scope.category = request.category }
         if request.merchant != nil { scope.merchant = request.merchant }
         scope.focus = Self.focus(request, result.evidence)
         await progress?(.calculated(result.evidence.headline))
-        let comment = result.evidence.figures.count > 1
+        // A projection keeps the app’s own wording, so it can’t turn into a promise.
+        let comment = result.evidence.figures.count > 1 && !request.tool.isProjection
             ? await observation(question: question, evidence: [result.evidence], progress: progress) : nil
         return AnalystTurnOutput(
             rows: result.rows, answer: [result.evidence.headline, comment].compactMap { $0 }.joined(separator: "\n\n"),
@@ -434,6 +519,10 @@ actor SQLAnalystService {
             let missing = requests.dropFirst(evidence.count).map { $0.tool.title.lowercased() }
             parts.append("Partial review. \(stopped) Not covered: \(missing.formatted(.list(type: .and))).")
         }
+        if question.lowercased().contains("retire") {
+            let goals = runner.read.snapshot.goals.filter { $0.kind == .retirement }.map(\.name)
+            parts.append(goals.isEmpty ? "To explore dates and assumptions, add a retirement goal in Goals." : "To explore dates and assumptions, open \(ToolFormat.list(goals)) in Goals.")
+        }
         parts.append("This covers only what is recorded in Shepherd. It doesn’t include prices, loan terms, taxes or plans you haven’t entered.")
         return AnalystTurnOutput(answer: parts.joined(separator: "\n\n"), status: .completed, truncated: stopped != nil,
                                  resolvedScope: scope, evidence: evidence, ledgerRevision: runner.read.revision,
@@ -457,7 +546,7 @@ actor SQLAnalystService {
                          "accounts": Array(router.snapshot.accounts.map(\.name).sorted().prefix(20))]
             let data = (try? JSONEncoder().encode(names)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
             let changes = offersChanges && authorization == nil && ChangeIntent.asksForChange(question) ? "\n" + QuestionRouter.changeGuide : ""
-            tools = QuestionRouter.toolGuide + changes + "\nNames in this ledger: \(data)\nWhen no tool fits, use SQL as follows.\n"
+            tools = ([QuestionRouter.toolGuide] + [router.goalGuide].compactMap { $0 }).joined(separator: "\n") + changes + "\nNames in this ledger: \(data)\nWhen no tool fits, use SQL as follows.\n"
         }
         let instruction = """
         \(tools)Select only the columns needed. Calculate requested totals and rankings in SQL using descriptive aliases.
@@ -519,7 +608,9 @@ actor SQLAnalystService {
                             return try await investigate(base, expected: InvestigationIntent.direction(question), question: question,
                                                          router: router, runner: runner, toolbox: toolbox, scope: scope, progress: progress)
                         }
-                        return await compose(question: question, request: request, runner: runner, scope: scope, progress: progress)
+                        let output = await compose(question: question, request: request, runner: runner, scope: scope, progress: progress)
+                        try Task.checkCancellation()
+                        return output
                     } catch is QuestionRouter.PlanError {
                         guard attempt == 0 else { throw AnalystError.queryFailed }
                         retryContext = "\nThe previous tool call was invalid. Use a listed tool, listed options and names from this ledger. Return corrected JSON only."

@@ -2,9 +2,11 @@
 
 [Product and engineering spec](SPEC.md) · [Copyable chat prompts](PROMPTS.md) · [Progress and handoffs](STATUS.md)
 
-**Phases 01–10B verified · Next up [Phase 11 — Interactive charts and reports](PROMPTS.md#phase-11).** Checkpoint C is complete. See [STATUS](STATUS.md) for evidence.
+**Phases 01–12B verified · Next up [Phase 13 — Transaction intelligence and reviews](PROMPTS.md#phase-13).** Checkpoint C is complete. See [STATUS](STATUS.md) for evidence.
 
 Phase 10B was added after phase 10. Answers were correct but read like lookups: the model was mostly skipped and replies came from fixed sentences. 10B makes the model write every reply while Swift keeps every number verified. Later phases build on how answers work, so it comes before phase 11.
+
+Phase 12B was added after phase 12. Goals ask you to type in returns, volatility and inflation. 12B estimates them from your holdings and market history, and compares calmer and riskier mixes.
 
 Open a new coding chat in this repository and paste its block. Each prompt assumes access to the same checkout. Finish or record partial work before changing chats. If a phase needs a second session, paste the same prompt again. The status file carries the context.
 
@@ -37,7 +39,8 @@ Numbers indicate recommended order. Dependencies indicate which phases must be c
 | [10](ROADMAP.md#phase-10) Multi-step investigations | Explain a change across several queries with visible evidence. | 08, 09 | [Prompt 10](PROMPTS.md#phase-10) |
 | [10B](ROADMAP.md#phase-10b) Conversational answers | Talk with Shepherd like a chatbot while every number stays verified. | 10 | [Prompt 10B](PROMPTS.md#phase-10b) |
 | [11](ROADMAP.md#phase-11) Interactive charts and reports | Turn verified findings into useful visuals and portable reports. | 10B | [Prompt 11](PROMPTS.md#phase-11) |
-| [12](ROADMAP.md#phase-12) Goals and scenario planning | Let the user explore a goal and understand uncertainty. | 09, 11 | [Prompt 12](PROMPTS.md#phase-12) |
+| [12](ROADMAP.md#phase-12) **Goals and scenario planning · Verified** | Let the user explore a goal and understand uncertainty. | 09, 11 | [Evidence](STATUS.md#session-history) |
+| [12B](ROADMAP.md#phase-12b) Growth odds from market history | See the odds of your investments growing by an amount, based on market history. | 12 | [Prompt 12B](PROMPTS.md#phase-12b) |
 | [13](ROADMAP.md#phase-13) Transaction intelligence and reviews | Flag useful changes without causing background surprises. | 10, 12 | [Prompt 13](PROMPTS.md#phase-13) |
 | [14](ROADMAP.md#phase-14) Optional public research | Support sourced public context without exposing financial records. | 10B | [Prompt 14](PROMPTS.md#phase-14) |
 | [15](ROADMAP.md#phase-15) Evaluation and private feedback | Find measurable weaknesses before investing in a custom model. | 10B | [Prompt 15](PROMPTS.md#phase-15) |
@@ -219,6 +222,28 @@ Implement approved goals, progress, editable contributions, inflation and return
 **Boundary** — Do not present forecasts as promises or infer missing material assumptions silently.
 
 [Start this phase](PROMPTS.md#phase-12)
+
+## Phase 12B
+
+### Growth odds from market history
+
+Add a Growth odds view for the investments in one account or all of them. The user picks an amount to grow by (or a target value), a date and optional monthly contributions. Contributions are shown separately and never counted as growth. Estimate from the current holdings and the cached daily adjusted prices, so return and volatility don’t have to be typed. Show where every estimate came from, its date range and coverage, and let the user override it. Phase 12 goals can use these estimates when the user chooses to. Their saved assumptions never change on their own.
+
+Use a seeded block bootstrap of real monthly returns as the default. Draw the same months for every asset, so holdings that fall together still do. Offer the existing Monte Carlo as a second method and show when the two disagree. Add stress tests for a 2008-style fall, a 1970s-style inflation and a lost decade. Label them as damage estimates without odds.
+
+Ten years of prices is too short to trust alone. Map holdings to broad asset classes with long-run return histories, use a holding’s own prices for how it moves, and pull its average return toward its asset class. Show the odds as a range that reflects short history as well as the trials. Report the share of the portfolio with no usable history, and refuse a result when too much is missing. Never fill a gap with a guess.
+
+Bundle dated, versioned public data for long-run asset class returns and US inflation. Record the source, license and retrieval date. Confirm that the license allows redistribution before adding any data. If no suitable source does, let the user import a file and say what is missing.
+
+Compare the current mix with a more conservative one, a more aggressive one and the saved target mix. For each, show the odds, the range, a poor outcome, the worst fall and the chance of ending with less than was put in. Show which compared mix reaches the user’s chosen odds with the smallest falls, or say that none does. Present this as a comparison and never as an instruction to buy, sell or switch.
+
+Add a typed growth tool for chat and reports that uses the app’s own wording, as Phase 12 projections do. Run off the main thread and support Stop.
+
+**Acceptance** — With fictional holdings and price histories, test a growth target with and without contributions, seed reproducibility, a constant-return history against a hand calculation, assets that fall together, short and missing histories, cash, unsupported and mixed-currency holdings, stale prices, invalid inputs, overrides, real versus nominal amounts, stress tests, mixes totaling 100%, “no mix reaches these odds” and cancellation. Test the method on past data it hasn’t seen and report how often outcomes fell inside its ranges, including where it does badly. Confirm that no run changes holdings, balances or saved goals, and that a projection sends no network request.
+
+**Boundary** — No personalized advice, trade instructions, automatic rebalancing or trading. No promises, and no odds without their data range and coverage. Do not add a live provider or change the existing refresh previews. Only public ticker symbols may leave the app, and only through the existing refresh.
+
+[Start this phase](PROMPTS.md#phase-12b)
 
 ## Phase 13
 

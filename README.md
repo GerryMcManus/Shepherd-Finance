@@ -12,8 +12,9 @@
 | --- | --- |
 | Dashboard | Filter by date preset, custom range, or account to inspect recorded and historical net worth, monthly income vs. expenses, category drill-downs, savings rate, emergency runway, transfers, pending items, and balance exceptions. Set a checking or savings balance manually. |
 | Transactions | Import bank and brokerage CSV files or a whole folder from one screen. Search by merchant or category. Select rows and choose **Set category…** to classify them. Choose **Review categories…** to check suggestions from the local AI model. |
-| Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. |
-| Analyst | Ask about spending, balances, runway or investments. Shepherd calculates common answers with the dashboard’s rules and shows the evidence. Other questions use one read-only query. Ask it to refile transactions or remember something, then approve the preview. |
+| Portfolio | Import positions, refresh quotes, compare modeled returns with the S&P 500, and review risk, allocation and fund overlap across accounts. See the odds of your investments growing by an amount. |
+| Analyst | Ask about spending, balances, runway or investments. Shepherd calculates common answers with the dashboard’s rules and shows the evidence. Other questions use one read-only query. Ask it to refile transactions or remember something, then approve the preview. Turn an answer into a report with charts, then save or export it. |
+| Goals | Plan a savings target or a retirement date. See how often your plan works across many simulated futures, compare better and worse cases, and try a change without saving it. |
 | Security | Export a password-protected backup of the database key. Recover a missing key from the lock screen. Manage memories, and review or undo category and transfer changes. |
 
 ## Shared financial calculations
@@ -39,6 +40,47 @@ An imported transfer or card payment label is not treated as confirmation, so th
 **Set balance…** on the dashboard records today’s balance for a checking, savings, credit card or loan account, or adds a new one. For cards and loans, enter what you owe as a positive number, or use a minus sign if you overpaid. Shepherd subtracts what you owe from net worth. Credit limits, due dates and minimum payments are not tracked.
 
 Recorded net worth and its chart hold the latest recorded balance. The dashboard shows how many later transactions are not included. Filtering to retirement, brokerage, card or loan accounts does not count them as emergency cash.
+
+## Goals and scenarios
+
+Open **Goals → New goal**, or tell Shepherd something like “I want to save $20,000 for a car by June 2030.” Nothing is saved until you choose **Save**.
+
+### Can you afford it?
+
+A savings goal needs the cost, the date, the accounts you’re starting from, how much you’ll add each month and where that money will be invested. You don’t enter returns, volatility or inflation. Shepherd works them out from your holdings and past markets, using the same method as **Growth odds**. If stocks are involved, import a stock history there first.
+
+- **Odds**: a range, with the dates and share of your holdings behind it.
+- **How it could turn out**: what you’d have in poor, middle and strong markets, and how far over or short of the cost that is.
+- **What would it take?**: the monthly amount that reaches the cost in 50%, 70%, 80% and 90% of trials.
+- **If you wait**: the odds one, two, three and five years later.
+- **Where the new money goes**: the same plan with new money in your current mix, US stocks, Treasuries or cash. You can also pick a holding you own. For a fund you don’t own, choose the closest broad market.
+- **In chat**: ask “If I invest $500 a month in stocks, can I afford a $60,000 car by December 2031?” or name a saved goal.
+
+Your current holdings are never moved in the simulation. Bank accounts in the goal are counted with no growth or interest. At least one account needs imported positions. Taxes on selling are left out. Results are estimates, not promises or advice.
+
+### Will your money last?
+
+A retirement goal needs the month you retire, the month the money must last through, yearly spending, any other income, your accounts, how much you’ll add each month and where that goes. Shepherd works out the rest from your holdings and past markets, as it does for savings goals.
+
+- **Odds**: how often every planned withdrawal is paid, as a range.
+- **How it could turn out**: what you’d have at retirement, how long the money lasts and what is left, in poor, middle and strong markets. Everything is in today’s money.
+- **What would it take?** and **What could you spend?**: the monthly saving, or the yearly spending, that lasts in 50%, 70%, 80% and 90% of trials.
+- **If you retire later**: the odds one, two, three and five years later.
+- **In chat**: ask “Am I on track for retirement?” or “What if I put $900 a month into stocks for retirement?”
+
+Withdrawals come from every investment in proportion to its size, and the mix never changes. Moving to safer investments with age isn’t included. Type any pension or Social Security yourself as other income. Taxes and withdrawal rules are left out.
+
+### Your own estimates
+
+Any goal can add your own return, volatility and inflation under **Use my own estimates**. That shows this second result beside the first:
+
+- **Result**: the share of trials that succeed, with what counts as success written beside it. A savings trial succeeds if the balance reaches the target at the end of the target month. A retirement trial succeeds if every planned withdrawal is paid in full through the last month.
+- **Range**: the chart shows the middle result, the middle half of trials and the middle 8 in 10. Switch between future money and today’s money.
+- **Cases**: the better and worse cases add points to your return and inflation. The starting values are examples you can edit.
+- **Try a change**: compare a different contribution, date, amount, return, volatility or inflation with your saved plan. It isn’t saved.
+- **In chat**: ask “Am I on track for my house goal?” or “What if I retire in 2050?” The numbers in a what-if come only from your words. The local model can choose a projection, but it never words one.
+
+Each month’s return is random around your average, with the spread set by your volatility. Months don’t depend on each other, which leaves out long slumps and recoveries. With zero volatility, every trial matches the steady calculation. The same seed and inputs repeat the same result. Taxes, account rules and anything you haven’t entered are left out. Results are estimates from your assumptions, not promises, and running one never changes a recorded balance.
 
 ## Optional Gmail connection
 
@@ -105,6 +147,8 @@ Press **⌘Return** or **Ask**. The model shown with the answer handles SQL, any
 
 **Changes you approve.** Ask Shepherd to refile transactions, for example “Categorize Green Market as Groceries” or “Mark Zed Person as a transfer”. It shows every transaction, the old and new values, and the effect on spending or income. Nothing changes until you choose **Apply**. Replying “yes” in the chat does nothing. If the ledger changed after the preview, Shepherd refuses and offers **Update preview**. **Undo** restores the old values unless those transactions changed again. **Security → Change history** lists these changes and those made with **Set category…**. Shepherd can’t move money, make payments or trade.
 
+**Reports.** Choose **Report** under an answer to see it with charts, tables, source dates and warnings. Point at a chart to read a value, or click to see the transactions behind it. Add “as a line chart” to your question, or pick a chart type in the report. **Save report** keeps a snapshot in the encrypted database. It doesn’t change when the ledger does, and it stays if you delete the chat. Find saved ones under **Reports**. **Export** makes a PDF, Excel workbook, CSV or Markdown file. You see a preview first and choose where to save it. Exported files are not encrypted. Answers from a custom query can’t become reports.
+
 **Memories you approve.** Say “Remember that I’m paid on the 15th”, or add a memory under **Security → Memory**. Only saved memories are used, in every chat, until you stop using, delete or let them expire. If a new one may disagree with an old one, you choose which to keep. “Always categorize Green Market as Groceries” saves a merchant memory. It fills in that category in **Review categories…**, and you still approve the change. Shepherd refuses text that looks like a password or an account number. Deleting a chat offers to delete the memories that came from it.
 
 The analyst sends your question, any saved memories and the approved schema to `127.0.0.1:11434`. A separate read-only SQLCipher connection allows one SELECT over approved fields in accounts, posted transactions, holdings and categories. Import source IDs, account links, private tables and schema inspection are excluded. A malformed query can get one repair with generic guidance. Stop interrupts a running ledger query.
@@ -158,6 +202,9 @@ Choose one account or **All accounts**. **Refresh prices** previews the symbols 
 - **Risk** uses modeled returns. Maximum drawdown is the largest decline from a prior peak. Beta divides portfolio/index covariance by index variance. Annualized volatility is the sample standard deviation of daily returns times √252. Beta, volatility and the score require 20 matched daily returns. Shepherd’s descriptive 0–100 score gives up to 50 points each for volatility and absolute drawdown, rising linearly to 40% and 50% respectively. This custom scale does not predict future losses.
 - **Allocation** groups stocks by sector and shows ETFs and mutual funds separately. Select a slice or category name for a second chart ranked by market value across selected accounts. Cash and fixed income are excluded from these charts. Expand **Sector exposure including funds** for the full portfolio breakdown. Edit **Classes & targets** to override classes by symbol and set one target mix totaling 100% for all selections. Drift is current minus target in percentage points. Allocation and return modeling require nonnegative values and a positive total.
 - **Overlap** adds the smaller reported weight of each shared position for every pair of distinct funds. The same fund held in several accounts counts once. Check the disclosure dates and coverage before comparing funds. Partial or differently dated filings can understate overlap. Sector and overlap calculations use [TickerInside data](https://tickerinside.com/api/) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), aggregated locally. Expand the data sources in the app for individual links.
+- **Growth odds** estimates how often your investments would grow by an amount, or reach a total, by a date. It resamples 12-month runs of past monthly returns and shows the odds as a range, with the dates and share of the portfolio behind it. It also compares calmer and riskier mixes and your saved target, and shows the damage a 2008-style fall, 1970s-style inflation or a lost decade would do. Results are estimates, not promises or advice. The method has done badly on past bond and cash returns. Taxes and fees are left out.
+
+Growth odds needs decades of stock returns. Bond, cash and inflation history is included, but no suitable stock source allows it. Import the monthly Fama/French 3 Factors CSV from the [Kenneth French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html), or any CSV with the columns `month,return_percent` or `month,total_return_index`, dividends included. You can type an average stock return instead. See [the data record](Documentation/MARKET_DATA.md) for sources and terms.
 
 Quotes may be delayed, and Yahoo’s chart endpoint is unofficial. A failed refresh can leave cached values in use. Check the quote date and coverage. The encrypted cache stays separate from the brokerage snapshots, so Dashboard and Analyst still use imported balances and holdings. The app makes no requests to market providers on unlock or import.
 
@@ -177,7 +224,7 @@ If you lose the original key and cannot decrypt a matching key backup, the datab
 
 ## Tests
 
-Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, read-only queries, change approval and undo, and memories.
+Run `swift test --build-system native` from the project root on macOS. The suite uses temporary databases, fictional CSV fixtures, and a mock analyst. It covers import validation, repeat imports, rollback, Inbox events, encrypted persistence, recovery key checks, backup tampering, read-only queries, change approval and undo, memories, goal projections, and growth odds.
 
 To check an installed local model with a fictional account, run `TEST_LOCAL_QWEN=1 TEST_QWEN_MODEL=qwen3.5:9b swift test --build-system native --filter AnalystTests.testLocalQwenWithSyntheticAccount`. Substitute the exact installed tag to check another model.
 
